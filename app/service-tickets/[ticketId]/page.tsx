@@ -1006,6 +1006,18 @@ function nearestHalfHoursFromMinutes(actualMinutes: number) {
   return Math.floor((mins + 14) / 30) / 2;
 }
 
+function getDefaultServicePayrollHours(actualMinutes: number) {
+  // Service payroll has a half-hour minimum, independent of customer billing.
+  const mins = Math.max(0, Math.round(Number(actualMinutes || 0)));
+  // Employee service trip midpoints round UP.
+  return Math.max(0.5, Math.floor((mins + 15) / 30) / 2);
+}
+
+function getPartialServicePayrollHours(actualMinutes: number) {
+  // A non-participant with zero net minutes does not earn the minimum.
+  return actualMinutes > 0 ? getDefaultServicePayrollHours(actualMinutes) : 0;
+}
+
 function getDefaultBillableHours(actualMinutes: number) {
   // Billable time rounds to the nearest half-hour, with exact 15-minute
   // midpoints rounding DOWN: 5h00–5h15 => 5.0, 5h16–5h45 => 5.5.
@@ -4350,7 +4362,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     );
     const submittedHours = hasOverride
       ? hoursOverrideByTrip[tripId]
-      : getDefaultBillableHours(computedMinutes);
+      : getDefaultServicePayrollHours(computedMinutes);
 
     if (computedMinutes > 10 * 60 && !hasOverride) {
       throw new Error(
@@ -4450,7 +4462,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
       if (minutes == null) return null;
       return {
         minutes,
-        hours: nearestHalfHoursFromMinutes(minutes),
+        hours: getPartialServicePayrollHours(minutes),
       };
     } catch {
       return null;
@@ -7067,9 +7079,11 @@ async function handleStartTrip(trip: TripDoc) {
       // Canonical actual minutes follow the confirmed worked hours. The raw
       // timer remains available separately in timerElapsedMinutes/workerTimers.
       const actualMinutes = Math.round(closeoutHours * 60);
-      const hoursToUse = Math.max(1, closeoutHours); // Customer billing minimum.
+      const hoursToUse = Object.prototype.hasOwnProperty.call(hoursOverrideByTrip, trip.id)
+        ? Math.max(1, closeoutHours)
+        : getDefaultBillableHours(timerElapsedMinutes); // Preserve customer billing rounding.
       const hoursAdjusted =
-        Math.abs(closeoutHours - nearestHalfHoursFromMinutes(timerElapsedMinutes)) >
+        Math.abs(closeoutHours - getDefaultServicePayrollHours(timerElapsedMinutes)) >
         0.000001;
 
       const crewConfirmed = applyHelperConfirmation(
@@ -7117,7 +7131,7 @@ async function handleStartTrip(trip: TripDoc) {
           const payrollHours =
             individualMinutes == null
               ? closeoutHours
-              : nearestHalfHoursFromMinutes(individualMinutes);
+              : getPartialServicePayrollHours(individualMinutes);
           return [member.uid, payrollHours];
         }),
       ) as Record<string, number>;
@@ -9385,7 +9399,7 @@ async function handleStartTrip(trip: TripDoc) {
                         typeof hoursOverrideByTrip[mobileFinishTrip.id] ===
                         "number"
                           ? hoursOverrideByTrip[mobileFinishTrip.id]
-                          : getDefaultBillableHours(
+                          : getDefaultServicePayrollHours(
                               getTripActiveMinutesAt(mobileFinishTrip, liveNowMs),
                             )
                       }
@@ -11271,7 +11285,7 @@ async function handleStartTrip(trip: TripDoc) {
                                       typeof hoursOverrideByTrip[trip.id] ===
                                       "number"
                                         ? hoursOverrideByTrip[trip.id]
-                                        : getDefaultBillableHours(
+                                        : getDefaultServicePayrollHours(
                                             billableMinutes,
                                           )
                                     }

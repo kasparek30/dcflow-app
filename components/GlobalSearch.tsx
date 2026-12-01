@@ -5,6 +5,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Box,
+  Button,
   Chip,
   CircularProgress,
   Divider,
@@ -19,6 +20,7 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import PeopleAltRoundedIcon from "@mui/icons-material/PeopleAltRounded";
 import ReceiptLongRoundedIcon from "@mui/icons-material/ReceiptLongRounded";
@@ -38,6 +40,7 @@ import {
   type QueryDocumentSnapshot,
   type QuerySnapshot,
 } from "firebase/firestore";
+import { onAuthStateChanged, getAuth } from "firebase/auth";
 import { db } from "../src/lib/firebase";
 
 type GlobalSearchResultType = "project" | "customer" | "serviceTicket" | "purchaseOrder";
@@ -60,6 +63,52 @@ type LoadedSearchRow = {
 
 const MAX_RESULTS_PER_GROUP = 6;
 const MIN_QUERY_LENGTH = 2;
+const MAX_RECENT_SEARCHES = 5;
+const RECENT_SEARCH_STORAGE_PREFIX = "dcflow.globalSearch.recent.v1:";
+
+type RecentSearch = Pick<GlobalSearchResult, "id" | "type">;
+
+function recentSearchKey(result: RecentSearch) {
+  return `${result.type}:${result.id}`;
+}
+
+function readRecentSearches(uid: string): RecentSearch[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_SEARCH_STORAGE_PREFIX + uid);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const seen = new Set<string>();
+    const results: RecentSearch[] = [];
+    for (const item of parsed) {
+      if (
+        !item || typeof item !== "object" ||
+        typeof item.id !== "string" || !item.id.trim() ||
+        !["project", "customer", "serviceTicket", "purchaseOrder"].includes(item.type)
+      ) continue;
+      const record: RecentSearch = { id: item.id, type: item.type };
+      const key = recentSearchKey(record);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(record);
+      if (results.length === MAX_RECENT_SEARCHES) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentSearches(uid: string, results: RecentSearch[]) {
+  try {
+    const key = RECENT_SEARCH_STORAGE_PREFIX + uid;
+    if (results.length === 0) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(results));
+  } catch {
+    // Browser storage may be blocked. Search and in-memory history still work.
+  }
+}
 
 function safeTrim(value: unknown) {
   return String(value ?? "").trim();
@@ -580,10 +629,63 @@ export default function GlobalSearch() {
   const [loading, setLoading] = useState(false);
   const [allResults, setAllResults] = useState<GlobalSearchResult[]>([]);
   const [loadError, setLoadError] = useState("");
+  const [userId, setUserId] = useState<string | null>(null);
+  const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
+  const [loadedForUser, setLoadedForUser] = useState<string | null>(null);
+  const popperRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const auth = getAuth(db.app);
+    let previousUid: string | null | undefined;
+    return onAuthStateChanged(auth, (user) => {
+      const uid = user?.uid ?? null;
+      if (uid === previousUid) return;
+      const isAccountChange = previousUid !== undefined;
+      previousUid = uid;
+      setUserId(uid);
+      setRecentSearches(uid ? readRecentSearches(uid) : []);
+      setAllResults([]);
+      setLoadedForUser(null);
+      setLoadError("");
+      setLoading(false);
+      if (isAccountChange) {
+        setInputValue("");
+        setFocused(false);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    function handleOutsideClick(event: PointerEvent) {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (anchorRef.current?.contains(target) || popperRef.current?.contains(target)) return;
+      setFocused(false);
+    }
+    document.addEventListener("pointerdown", handleOutsideClick);
+    return () => document.removeEventListener("pointerdown", handleOutsideClick);
+  }, []);
+
+  function handleSearchBlur(event: React.FocusEvent<HTMLElement>) {
+    const next = event.relatedTarget;
+    if (next instanceof Node && (
+      anchorRef.current?.contains(next) || popperRef.current?.contains(next)
+    )) return;
+    setFocused(false);
+  }
 
   const trimmedInput = inputValue.trim();
   const canSearch = trimmedInput.length >= MIN_QUERY_LENGTH;
-  const hasLoadedResults = allResults.length > 0;
+  const hasLoadedResults = userId !== null && loadedForUser === userId;
+
+  const recentResults = useMemo(() => {
+    if (!hasLoadedResults) return [];
+    const byKey = new Map(allResults.map((result) => [recentSearchKey(result), result]));
+    return recentSearches.flatMap((record) => {
+      const result = byKey.get(recentSearchKey(record));
+      return result ? [result] : [];
+    });
+  }, [allResults, hasLoadedResults, recentSearches]);
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
@@ -605,8 +707,10 @@ export default function GlobalSearch() {
     let cancelled = false;
 
     async function run() {
-      if (!focused && !canSearch) return;
-      if (hasLoadedResults) return;
+      if (!userId || !focused || hasLoadedResults) {
+        setLoading(false);
+        return;
+      }
 
       setLoading(true);
       setLoadError("");
@@ -614,8 +718,9 @@ export default function GlobalSearch() {
       try {
         const results = await loadGlobalSearchResults();
 
-        if (!cancelled) {
+        if (!cancelled && getAuth(db.app).currentUser?.uid === userId) {
           setAllResults(results);
+          setLoadedForUser(userId);
         }
       } catch (error) {
         if (!cancelled) {
@@ -637,10 +742,10 @@ export default function GlobalSearch() {
     return () => {
       cancelled = true;
     };
-  }, [focused, canSearch, hasLoadedResults]);
+  }, [focused, userId, hasLoadedResults]);
 
   const groupedResults = useMemo(() => {
-    if (!canSearch) {
+    if (!canSearch || !hasLoadedResults) {
       return {
         purchaseOrders: [],
         projects: [],
@@ -693,10 +798,9 @@ const matches = allResults
         customers.length +
         serviceTickets.length,
     };
-  }, [allResults, canSearch, trimmedInput]);
+  }, [allResults, canSearch, trimmedInput, hasLoadedResults]);
 
-  const popperOpen =
-    focused && (canSearch || loading || Boolean(loadError) || inputValue.length > 0);
+  const popperOpen = focused && userId !== null;
 
   const helperLabel = useMemo(() => {
     if (loading) return "Loading";
@@ -706,9 +810,29 @@ const matches = allResults
   }, [allResults.length, hasLoadedResults, loadError, loading]);
 
   function handleNavigate(result: GlobalSearchResult) {
+    const uid = getAuth(db.app).currentUser?.uid;
+    if (!uid || uid !== userId || !hasLoadedResults) return;
+
+    const record: RecentSearch = { id: result.id, type: result.type };
+    const next = [
+      record,
+      ...recentSearches.filter((item) => recentSearchKey(item) !== recentSearchKey(record)),
+    ].slice(0, MAX_RECENT_SEARCHES);
+    setRecentSearches(next);
+    writeRecentSearches(uid, next);
+
     setInputValue("");
     setFocused(false);
     router.push(result.href);
+  }
+
+  function clearRecentSearches() {
+    const uid = getAuth(db.app).currentUser?.uid;
+    if (!uid || uid !== userId) return;
+    setRecentSearches([]);
+    writeRecentSearches(uid, []);
+    inputRef.current?.focus();
+    setFocused(true);
   }
 
   function clearSearch() {
@@ -779,10 +903,8 @@ const matches = allResults
     return (
       <ListItemButton
         key={`${result.type}-${result.id}`}
-        onMouseDown={(event) => {
-          event.preventDefault();
-          handleNavigate(result);
-        }}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => handleNavigate(result)}
         sx={{
           borderRadius: 1,
           px: 1.25,
@@ -907,7 +1029,14 @@ const matches = allResults
   }
 
   return (
-    <Box ref={anchorRef} sx={{ width: "100%", maxWidth: 680 }}>
+    <Box
+      ref={anchorRef}
+      onBlur={handleSearchBlur}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setFocused(false);
+      }}
+      sx={{ width: "100%", maxWidth: 680 }}
+    >
       <Paper
         elevation={0}
         sx={{
@@ -969,11 +1098,12 @@ backgroundColor:
         <InputBase
           inputRef={inputRef}
           value={inputValue}
-          onChange={(event) => setInputValue(event.target.value)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => {
-            window.setTimeout(() => setFocused(false), 120);
+          onChange={(event) => {
+            setInputValue(event.target.value);
+            setFocused(true);
           }}
+          onFocus={() => setFocused(true)}
+          onClick={() => setFocused(true)}
           placeholder="Search projects, customers, tickets, PO#..."
           inputProps={{
             "aria-label": "Search projects, customers, service tickets, and purchase orders",
@@ -1037,6 +1167,7 @@ backgroundColor:
       </Paper>
 
       <Popper
+        ref={popperRef}
         open={popperOpen}
         anchorEl={anchorRef.current}
         placement="bottom-start"
@@ -1150,7 +1281,58 @@ backgroundColor:
           </Box>
 
           <Box sx={{ p: 1, maxHeight: 560, overflow: "auto" }}>
-            {!canSearch ? (
+            {!canSearch && recentSearches.length > 0 ? (
+              <Box>
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  alignItems="center"
+                  sx={{ px: 1.25, pb: 0.75 }}
+                >
+                  <HistoryRoundedIcon fontSize="small" sx={{ color: "text.secondary" }} />
+                  <Typography
+                    variant="caption"
+                    sx={{
+                      flex: 1,
+                      color: "text.secondary",
+                      fontWeight: 900,
+                      textTransform: "uppercase",
+                      letterSpacing: 0.65,
+                    }}
+                  >
+                    Recent Searches
+                  </Typography>
+                  <Button
+                    size="small"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={clearRecentSearches}
+                    sx={{ textTransform: "none", fontSize: 12, fontWeight: 700 }}
+                  >
+                    Clear history
+                  </Button>
+                </Stack>
+                {recentResults.length > 0 ? (
+                  <Stack spacing={0.25}>{recentResults.map(renderResult)}</Stack>
+                ) : loadError ? (
+                  <Typography variant="caption" color="error" sx={{ display: "block", px: 1.25, py: 1.5 }}>
+                    Recent records could not be loaded. Reopen search to retry.
+                  </Typography>
+                ) : !hasLoadedResults ? (
+                  <Stack direction="row" spacing={1} alignItems="center" sx={{ px: 1.25, py: 1.5 }}>
+                    <CircularProgress size={16} />
+                    <Typography variant="caption" color="text.secondary">Loading recent searches...</Typography>
+                  </Stack>
+                ) : (
+                  <Typography variant="caption" color="text.secondary" sx={{ display: "block", px: 1.25, py: 1.5 }}>
+                    No recent records are available. Start typing to search again.
+                  </Typography>
+                )}
+                <Divider sx={{ my: 0.75 }} />
+                <Typography variant="caption" color="text.secondary" sx={{ display: "block", textAlign: "center", py: 0.5 }}>
+                  Select a recent result or start typing to search
+                </Typography>
+              </Box>
+            ) : !canSearch ? (
               <Box sx={{ px: 1.25, py: 2.5 }}>
                 <Stack direction="row" spacing={1.25} alignItems="center">
                   <Box
@@ -1177,7 +1359,7 @@ backgroundColor:
                   </Box>
                 </Stack>
               </Box>
-            ) : loading ? (
+            ) : loading || (!hasLoadedResults && !loadError) ? (
               <Stack
                 direction="row"
                 spacing={1.25}
