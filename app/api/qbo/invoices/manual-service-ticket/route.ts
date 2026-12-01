@@ -6,6 +6,7 @@ import { RouteError, clean, finite, hash, validId, requireBillingUser, normalize
 
 import { allocationFingerprint, manageAllocation } from "../_allocation-server";
 
+import { refreshTPSAfterBilling } from "../_tps-automation";
 import { manageCallbacks } from "../_callback-server";
 
 export const runtime = "nodejs";
@@ -155,6 +156,7 @@ async function refreshExistingInvoice(
     tx.update(ticketRef, { "billing.qboDocNumber": invoice.docNumber, "billing.qboSyncedAt": now });
     return { invoice, allocationStatus, linkedTicketCount: others.length + 1, syncedAt: now };
   });
+  await refreshTPSAfterBilling(db, actor, ticketId);
   return NextResponse.json({ ok: true, ...result });
 }
 
@@ -166,8 +168,8 @@ export async function POST(req: Request) {
     const ticketId = clean(body?.ticketId);
     const action = clean(body?.action);
     if (!validId(ticketId) || !["preview", "history", "confirm_invoice", "confirm_no_charge", "refresh_invoice", "allocation_view", "save_allocation", "callback_view", "save_callback_review"].includes(action)) throw new RouteError(400, "Invalid ticket or action.");
-    if (action === "allocation_view" || action === "save_allocation") return NextResponse.json(await manageAllocation(db, ticketId, actor, body));
-    if (action === "callback_view" || action === "save_callback_review") return NextResponse.json(await manageCallbacks(db, ticketId, actor, body));
+    if (action === "allocation_view" || action === "save_allocation") { const result=await manageAllocation(db, ticketId, actor, body); if(action==="save_allocation") await refreshTPSAfterBilling(db,actor,ticketId); return NextResponse.json(result); }
+    if (action === "callback_view" || action === "save_callback_review") { const result=await manageCallbacks(db, ticketId, actor, body); if(action==="save_callback_review") await refreshTPSAfterBilling(db,actor,ticketId); return NextResponse.json(result); }
     const ticketRef = db.collection("serviceTickets").doc(ticketId);
     const first = await ticketRef.get();
     const ticket = first.data();
@@ -281,6 +283,7 @@ export async function POST(req: Request) {
         createdAt: now, createdByUid: actor.uid, createdByName: actor.name, createdByRole: actor.role });
       return { updatedBilling: billing, manualCloseout, ...audit, activityId: activityRef.id };
     });
+    await refreshTPSAfterBilling(db,actor,ticketId);
     return NextResponse.json({ ok: true, ...result });
   } catch (err: unknown) {
     if (err instanceof RouteError) return NextResponse.json({ error: err.message }, { status: err.status });

@@ -6,6 +6,7 @@ import {
   getQboCookieValues,
 } from "../../_lib";
 import { adminDb } from "../../admin-db";
+import { refreshTPSAfterBilling } from "../_tps-automation";
 import { randomUUID } from "node:crypto";
 import { RouteError, clean, finite, hash, validId, requireBillingUser, normalizeInvoice } from "../_billing-shared";
 
@@ -540,6 +541,7 @@ export async function POST(req: Request) {
       tx.delete(lock);
       return { updatedAt: syncedAt, updatedBilling: nextBilling, snapshotCaptured: captured };
     });
+    await refreshTPSAfterBilling(store,actor,serviceTicketId);
     return NextResponse.json({ ok: true, message: "Invoice created in QBO.", serviceTicketId, qboInvoiceId, qboDocNumber, qboInvoiceUrl, updatedTicketStatus: "invoiced", ...result });
   } catch (err: unknown) {
     let message = err instanceof RouteError ? err.message : "Invoice creation failed. Check the server log and billing details.";

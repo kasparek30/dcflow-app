@@ -2,19 +2,28 @@ import { RouteError, clean, finite, hash, validId, normalizeInvoice } from './_b
 import { allocationFingerprint, allocationRows } from './_allocation-server';
 import { calculateAllocation, type AllocationTotal } from '../../../../src/lib/tps-invoice-allocation';
 import { calculateTPS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSCallback } from '../../../../src/lib/tps-score';
-import { validPolicy, readTripHours, readFinancialTotals } from '../../../../src/lib/tps-source-inputs';
+import { validPolicy, readTripHours, readFinancialTotals, resolveEstimate, resolveNoMaterials } from '../../../../src/lib/tps-source-inputs';
 import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
 import { getQboCookieValues } from '../_lib';
 type Actor = {uid:string; role:string; name:string};
 const manage = (role:unknown) => role==='admin'||role==='manager';
 const ver = (s:FirebaseFirestore.DocumentSnapshot) => s.updateTime ? `${s.updateTime.seconds}:${s.updateTime.nanoseconds}` : 'missing';
 const revisions = (docs:FirebaseFirestore.DocumentSnapshot[]) => docs.map(d=>({path:d.ref.path,revision:ver(d)})).sort((a,b)=>a.path.localeCompare(b.path));
-const emptyPolicy:TPSPolicy = {revenuePerCrewHourTarget:null,callbackPenalty:null};
+const emptyPolicy:TPSPolicy = {callbackPenalty:null};
 const actions = ['settings_view','save_settings','ticket_view','confirm_targets','calculate_save'];
+const biller = (role:unknown) => manage(role)||role==='dispatcher'||role==='billing';
 export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any) {
-  if (!manage(actor.role)) throw new RouteError(403,'TPS is restricted to administrators and managers.');
+  return evaluateTPS(db,actor,body,false);
+}
+// Internal calls only, after an authenticated billing/review transaction commits.
+export async function autoSaveTPS(db:FirebaseFirestore.Firestore, actor:Actor, ticketId:string) {
+  await evaluateTPS(db,actor,{action:'auto_save',ticketId},true);
+}
+async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any, automatic:boolean) {
+  const allowed=automatic?biller:manage;
+  if (!allowed(actor.role)) throw new RouteError(403,'TPS is restricted to administrators and managers.');
   const action=clean(body?.action);
-  if (!actions.includes(action)) throw new RouteError(400,'Invalid TPS action.');
+  if (automatic ? action!=='auto_save' : !actions.includes(action)) throw new RouteError(400,'Invalid TPS action.');
   const settingsAction=action==='settings_view'||action==='save_settings';
   const ticketId=clean(body?.ticketId);
   if (!settingsAction&&!validId(ticketId)) throw new RouteError(400,'Select a valid ticket.');
@@ -22,23 +31,24 @@ export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, bod
   const realmId=settingsAction?null:(await getQboCookieValues()).realmId;
   return db.runTransaction(async tx=>{
     const u=await tx.get(db.collection('users').doc(actor.uid));
-    if (!u.exists||(u.data()?.active??true)!==true||!manage(u.data()?.role)) throw new RouteError(403,'Management access is no longer available.');
+    if (!u.exists||(u.data()?.active??true)!==true||!allowed(u.data()?.role)) throw new RouteError(403,'Management access is no longer available.');
     const policyRef=db.collection('tpsSettings').doc('current');
     const policySnap=await tx.get(policyRef);
     const savedPolicy=policySnap.data();
     const approved=!!savedPolicy&&savedPolicy.engineVersion===TPS_ENGINE_VERSION&&validPolicy(savedPolicy.policy);
-    const policy:TPSPolicy=approved?savedPolicy!.policy:emptyPolicy;
+    const policy:TPSPolicy=approved?{callbackPenalty:savedPolicy!.policy.callbackPenalty}:emptyPolicy;
     const policyVersion=approved?clean(savedPolicy!.policyVersion):null;
     if (settingsAction) {
-      if (action==='settings_view') return {ok:true,policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
+      if (action==='settings_view') return {ok:true,policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION,previousCallbackPenalty:validPolicy(savedPolicy?.policy)?savedPolicy!.policy.callbackPenalty:null};
       if (body.revision!==ver(policySnap)) throw new RouteError(409,'Settings changed. Reload before saving.');
-      const next:TPSPolicy={revenuePerCrewHourTarget:finite(body.revenuePerCrewHourTarget),callbackPenalty:finite(body.callbackPenalty)};
+      const next:TPSPolicy={callbackPenalty:finite(body.callbackPenalty)};
       const note=clean(body.note);
-      if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve a positive revenue target and a 0–20 point callback penalty; enter an approval note.');
+      if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve a 0–20 point callback penalty and enter an approval note.');
       const now=new Date().toISOString(), audit=policyRef.collection('history').doc();
       const data={schemaVersion:1,engineVersion:TPS_ENGINE_VERSION,policy:next,policyVersion:audit.id,approvedAt:now,approvedByUid:actor.uid,approvedByName:actor.name,approvalNote:note};
       tx.set(policyRef,data);tx.create(audit,data);return {ok:true,policyVersion:audit.id};
     }
+    if(automatic&&!approved) return {ok:true,skipped:true};
     const ticketRef=db.collection('serviceTickets').doc(ticketId), recordRef=db.collection('ticketBillingRecords').doc(ticketId);
     const targetRef=db.collection('tpsTicketTargets').doc(ticketId), scoreRef=db.collection('tpsScores').doc(ticketId);
     const [ticketSnap,recordSnap,targetSnap,scoreSnap,tripSnap]=await Promise.all([tx.get(ticketRef),tx.get(recordRef),tx.get(targetRef),tx.get(scoreRef),tx.get(db.collection('trips').where('link.serviceTicketId','==',ticketId).limit(101))]);
@@ -59,8 +69,7 @@ export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, bod
     const tripRevision=hash(revisions(tripDocs));
     const targetFingerprint=hash([ticketId,expectedMinutes,expectedSell,ver(recordSnap),tripRevision]);
     const targetValid=target?.fingerprint===targetFingerprint;
-    const estimateConfirmed=targetValid&&target?.estimateConfirmed===true&&expectedMinutes!==null&&expectedMinutes>0;
-    const noMaterialsConfirmed=targetValid&&target?.noMaterialsConfirmed===true&&hours.noMaterialsEvidence&&(expectedSell===0||expectedSell===null);
+    const estimateConfirmed=resolveEstimate(expectedMinutes,targetValid&&typeof target?.estimateConfirmed==='boolean'?target.estimateConfirmed:null);
     let billingStatus:TPSInput['billingStatus']='missing';
     let totals:AllocationTotal|null=null;
     let invoiceSyncedAt:string|null=null;
@@ -110,6 +119,7 @@ export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, bod
     }
     if (callbacks) callbacks.sort((a,b)=>a.id.localeCompare(b.id));
     const financial=readFinancialTotals(totals);
+    const noMaterialsConfirmed=resolveNoMaterials(hours.noMaterialsEvidence,expectedSell,financial.billedMaterialRevenue,billingStatus==='verified',targetValid&&typeof target?.noMaterialsConfirmed==='boolean'?target.noMaterialsConfirmed:null);
     const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,billingStatus,...financial,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
     const result=calculateTPS(input,policy);
     // Require explicit policy approval even when no attributable callbacks exist.
@@ -128,13 +138,14 @@ export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, bod
       const data={schemaVersion:1,ticketId,fingerprint:targetFingerprint,estimateConfirmed:body.estimateConfirmed,noMaterialsConfirmed:body.noMaterialsConfirmed,expectedMinutes,expectedSell,note,confirmedAt:new Date().toISOString(),confirmedByUid:actor.uid,confirmedByName:actor.name};
       tx.set(targetRef,data);tx.create(targetRef.collection('history').doc(),data);return {ok:true};
     }
-    if(action==='calculate_save') {
-      if(body.revision!==revision) throw new RouteError(409,'Scoring inputs changed. Reload before saving.');
+    if(action==='calculate_save'||automatic) {
+      if(automatic&&(!approved||!closed||(!billed&&!noCharge))) return {ok:true,skipped:true};
+      if(!automatic&&body.revision!==revision) throw new RouteError(409,'Scoring inputs changed. Reload before saving.');
       if(!approved) throw new RouteError(409,'Approve TPS settings before saving scores.');
       if(!closed||(!billed&&!noCharge)) throw new RouteError(409,'Only verified closed billing records can be scored.');
       if(prior?.sourceRevision===revision) return {ok:true,unchanged:true,snapshotId:prior.snapshotId};
       const history=scoreRef.collection('history').doc();
-      const data={schemaVersion:1,ticketId,customerId,engineVersion:TPS_ENGINE_VERSION,sourceRevision:revision,sourceRevisions,policyVersion,policy,input,result,warnings,invoiceSyncedAt,calculatedAt:new Date().toISOString(),calculatedByUid:actor.uid,calculatedByName:actor.name,snapshotId:history.id};
+      const data={schemaVersion:1,ticketId,customerId,engineVersion:TPS_ENGINE_VERSION,sourceRevision:revision,sourceRevisions,policyVersion,policy,input,result,warnings,invoiceSyncedAt,calculatedAt:new Date().toISOString(),calculatedByUid:actor.uid,calculatedByName:actor.name,calculationSource:automatic?'billing_event':'manual',snapshotId:history.id};
       tx.set(scoreRef,data);tx.create(history,data);return {ok:true,snapshotId:history.id};
     }
     // Report metadata is derived from the same transaction as the score, not current scheduling assignments.

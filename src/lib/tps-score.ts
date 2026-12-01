@@ -1,11 +1,9 @@
 /** Phase 3A: pure, versioned TPS engine. No database, browser or Firebase dependencies. */
-export const TPS_ENGINE_VERSION = '3A.1' as const;
-export const TPS_WEIGHTS = { time: 25, labor: 20, materials: 20, revenue: 15, quality: 20 } as const;
+export const TPS_ENGINE_VERSION = '6.1' as const;
+export const TPS_WEIGHTS = { time: 25, labor: 30, materials: 25, quality: 20 } as const;
 export type TPSComponent = keyof typeof TPS_WEIGHTS;
 export type TPSStatus = 'scored' | 'provisional' | 'pending' | 'excluded';
 export type TPSPolicy = {
-  /** Management-selected target, NOT necessarily the customer hourly labor rate. */
-  revenuePerCrewHourTarget: number | null;
   /** Configurable draft penalty per manager-confirmed original-work callback. */
   callbackPenalty: number | null;
 };
@@ -74,7 +72,7 @@ export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
   const primary = input.actualPrimaryHours;
   const crew = input.actualCrewHours;
   const consistentHours = !(nonnegative(primary) && nonnegative(crew) && crew + 0.000001 < primary);
-  if (!input.estimateConfirmed || !positive(input.expectedHours)) add('time',null,'Confirm a positive expected duration before scoring time.');
+  if (!input.estimateConfirmed || !positive(input.expectedHours)) add('time',null,'Recorded estimate is missing or ambiguous; review the original expected duration.');
   else if (!positive(primary) || !consistentHours) add('time',null,'Primary technician hours are missing, zero or inconsistent with crew hours.');
   else {
     metrics.timeEfficiency = ratio(input.expectedHours, primary);
@@ -82,31 +80,24 @@ export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
   }
   const billingProblem = input.billingStatus === 'allocation_pending' ? 'Shared invoice allocation requires review.' : input.billingStatus === 'classification_pending' ? 'Invoice line classification requires review.' : 'Verified invoice data is missing.';
   if (input.billingStatus !== 'verified') {
-    add('labor',null,billingProblem); add('materials',null,billingProblem); add('revenue',null,billingProblem);
+    add('labor',null,billingProblem); add('materials',null,billingProblem);
   } else {
     if (!positive(primary) || !consistentHours || !finite(input.netBilledLaborHours) || !finite(input.netBilledLaborRevenue)) add('labor',null,'Verified net billed labor or actual primary hours are missing or inconsistent.');
     else {
       metrics.laborRealization = ratio(input.netBilledLaborHours, primary);
-      add('labor',metrics.laborRealization === null ? null : pointsFor(metrics.laborRealization,20),'Net billed labor hours divided by actual primary hours, capped at 20. Credits reduce net hours.');
+      add('labor',metrics.laborRealization === null ? null : pointsFor(metrics.laborRealization,30),'Net billed labor hours divided by actual primary hours, capped at 30. Credits reduce net hours.');
     }
     if (!nonnegative(input.expectedMaterialSell) || !finite(input.billedMaterialRevenue)) add('materials',null,'Verified expected material sell or billed material revenue is missing.');
     else if (input.expectedMaterialSell === 0) {
-      if (input.noMaterialsConfirmed && input.billedMaterialRevenue === 0) add('materials',20,'Confirmed no-materials job: no material revenue to recover.');
-      else add('materials',null,'Zero material expectation requires explicit review of actual material use and billing.');
+      if (input.noMaterialsConfirmed && input.billedMaterialRevenue === 0) add('materials',25,'Confirmed no-materials job: no material revenue to recover.');
+      else add('materials',null,'Zero material expectation requires verified no-materials closeout evidence or review.');
     } else if (input.noMaterialsConfirmed) add('materials',null,'Confirmed no-materials flag conflicts with a positive material expectation.');
     else {
       metrics.materialRecovery = ratio(input.billedMaterialRevenue,input.expectedMaterialSell);
-      add('materials',metrics.materialRecovery === null ? null : pointsFor(metrics.materialRecovery,20),'Billed material revenue divided by expected material sell, capped at 20.');
+      add('materials',metrics.materialRecovery === null ? null : pointsFor(metrics.materialRecovery,25),'Billed material revenue divided by expected material sell, capped at 25.');
     }
-    if (!positive(crew) || !consistentHours || !finite(input.revenueExcludingTax)) add('revenue',null,'Verified total crew hours or tax-exclusive revenue are missing or inconsistent.');
-    else {
-      metrics.revenuePerCrewHour = ratio(input.revenueExcludingTax,crew);
-      if (!positive(policy.revenuePerCrewHourTarget)) add('revenue',null,'Management must set a positive revenue-per-crew-hour target.');
-      else {
-        const r = metrics.revenuePerCrewHour === null ? null : ratio(metrics.revenuePerCrewHour,policy.revenuePerCrewHourTarget);
-        add('revenue',r === null ? null : pointsFor(r,15),'Tax-exclusive revenue per total crew hour divided by the selected target, capped at 15.');
-      }
-    }
+    // Informational only: helper participation and revenue per employee-hour do not award points.
+    if (positive(crew) && consistentHours && finite(input.revenueExcludingTax)) metrics.revenuePerCrewHour = ratio(input.revenueExcludingTax,crew);
   }
   if (!Array.isArray(input.callbacks) || input.callbacks.some(c => !c || typeof c.id !== 'string' || !c.id.trim() || !decisions.has(c.decision)) || new Set(input.callbacks.map(c=>c.id)).size !== input.callbacks.length) add('quality',null,'Callback links/reviews are missing, invalid or duplicated.');
   else {

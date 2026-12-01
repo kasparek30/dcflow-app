@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Alert, Box, Button, Checkbox, Chip, Divider, FormControlLabel, LinearProgress, Paper, Stack, TextField, Typography } from '@mui/material';
 import { auth } from '../../src/lib/firebase';
-import type { TPSInput, TPSPolicy, TPSResult, TPSComponent } from '../../src/lib/tps-score';
+import { TPS_WEIGHTS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSResult, type TPSComponent } from '../../src/lib/tps-score';
 
 type TicketView = {
   ticketId: string;
@@ -23,7 +23,7 @@ type TicketView = {
   targetConfirmation: { confirmedAt?: string; confirmedByName?: string; note?: string } | null;
   previousSnapshot: { snapshotId: string; calculatedAt: string; status: string | null; score: number | null; stale: boolean } | null;
 };
-const labels: Record<TPSComponent,string> = { time:'Time vs Expected', labor:'Labor Performance', materials:'Material Performance', revenue:'Revenue per Crew Hour', quality:'Quality / Callbacks' };
+const labels: Record<TPSComponent,string> = { time:'Time vs Expected', labor:'Labor Performance', materials:'Material Performance', quality:'Quality / Callbacks' };
 const statusLabels: Record<TPSResult['status'],string> = { scored:'Scored', provisional:'Provisional', pending:'Pending', excluded:'Excluded' };
 const numeric = (v: number | null | undefined, suffix = '') => typeof v === 'number' && Number.isFinite(v) ? `${v.toLocaleString('en-US',{maximumFractionDigits:2})}${suffix}` : 'Not verified';
 const money = (v: number | null | undefined) => typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString('en-US',{style:'currency',currency:'USD'}) : 'Not verified';
@@ -49,7 +49,7 @@ async function request(uid: string, ticketId: string, body: Record<string,unknow
 function parseView(data: any, ticketId: string): TicketView {
   const v=data?.view;
   if(!v || v.ticketId!==ticketId || typeof v.revision!=='string' || !v.revision || !v.input || !v.policy || !v.result || !v.result.metrics || !Array.isArray(v.result.parts) || !Array.isArray(v.result.blockers) || !Array.isArray(v.warnings) || !Object.prototype.hasOwnProperty.call(statusLabels,v.result.status)) throw new Error('Incomplete or invalid TPS response. Reload the ticket.');
-  if(v.result.parts.length!==5 || new Set(v.result.parts.map((p: any)=>p?.key)).size!==5 || v.result.parts.some((p:any)=>!p||!Object.prototype.hasOwnProperty.call(labels,p.key)||typeof p.max!=='number'||!Number.isFinite(p.max)||p.max<=0||(p.points!==null&&(typeof p.points!=='number'||!Number.isFinite(p.points)||p.points<0||p.points>p.max)))) throw new Error('TPS breakdown is invalid. Reload the ticket.');
+  if(v.result.engineVersion!==TPS_ENGINE_VERSION || v.result.parts.length!==4 || new Set(v.result.parts.map((p: any)=>p?.key)).size!==4 || v.result.parts.some((p:any)=>!p||!Object.prototype.hasOwnProperty.call(labels,p.key)||typeof p.max!=='number'||!Number.isFinite(p.max)||p.max!==TPS_WEIGHTS[p.key as TPSComponent]||(p.points!==null&&(typeof p.points!=='number'||!Number.isFinite(p.points)||p.points<0||p.points>p.max)))) throw new Error('TPS breakdown is invalid. Reload the ticket.');
   if(v.result.status==='scored' ? typeof v.result.score!=='number'||!Number.isFinite(v.result.score)||v.result.score<0||v.result.score>100 : v.result.score!==null) throw new Error('TPS score response is invalid. Reload the ticket.');
   return v as TicketView;
 }
@@ -99,11 +99,11 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
   const result=view?.result;
   const notices=view?[...new Set([...view.result.blockers,...view.warnings])]:[];
   const metrics=view?[
-    ['Recorded expected duration',numeric(view.input.expectedHours,' hrs')],['Actual primary technician hours',numeric(view.input.actualPrimaryHours,' hrs')],['Total crew hours',numeric(view.input.actualCrewHours,' hrs')],['Net billed labor hours',numeric(view.input.netBilledLaborHours,' hrs')],['Net billed labor revenue',money(view.input.netBilledLaborRevenue)],['Expected material sell',money(view.input.expectedMaterialSell)],['Actual material revenue',money(view.input.billedMaterialRevenue)],['Revenue before sales tax',money(view.input.revenueExcludingTax)],['Revenue per crew hour',money(view.result.metrics.revenuePerCrewHour)],['Crew-hour revenue target',money(view.policy.revenuePerCrewHourTarget)],['Labor realization',percent(view.result.metrics.laborRealization)],['Material recovery',percent(view.result.metrics.materialRecovery)],['Confirmed attributable callbacks',numeric(view.result.metrics.confirmedCallbacks)],['Unresolved callbacks',numeric(view.result.metrics.unresolvedCallbacks)]
+    ['Recorded expected duration',numeric(view.input.expectedHours,' hrs')],['Actual primary technician hours',numeric(view.input.actualPrimaryHours,' hrs')],['Total crew hours',numeric(view.input.actualCrewHours,' hrs')],['Net billed labor hours',numeric(view.input.netBilledLaborHours,' hrs')],['Net billed labor revenue',money(view.input.netBilledLaborRevenue)],['Expected material sell',money(view.input.expectedMaterialSell)],['Actual material revenue',money(view.input.billedMaterialRevenue)],['Revenue before sales tax',money(view.input.revenueExcludingTax)],['Revenue per employee labor hour (info)',money(view.result.metrics.revenuePerCrewHour)],['Unrecovered labor hours',numeric(view.input.billingStatus==='verified'&&typeof view.input.actualPrimaryHours==='number'&&typeof view.input.netBilledLaborHours==='number'?Math.max(0,view.input.actualPrimaryHours-view.input.netBilledLaborHours):null,' hrs')],['Labor realization',percent(view.result.metrics.laborRealization)],['Material recovery',percent(view.result.metrics.materialRecovery)],['Confirmed attributable callbacks',numeric(view.result.metrics.confirmedCallbacks)],['Unresolved callbacks',numeric(view.result.metrics.unresolvedCallbacks)]
   ]:[];
   return <Paper variant="outlined" sx={{p:2,mb:2}}><Stack spacing={2}>
     <Stack direction={{xs:'column',sm:'row'}} spacing={1} justifyContent="space-between" alignItems={{xs:'stretch',sm:'center'}}>
-      <Box><Typography variant="h6" fontWeight={700}>Ticket Performance Score (TPS)</Typography><Typography variant="body2" color="text.secondary">Management only · 100-point score · Phase 4</Typography></Box>
+      <Box><Typography variant="h6" fontWeight={700}>Ticket Performance Score (TPS)</Typography><Typography variant="body2" color="text.secondary">Management only · 100-point score · Version 6.1</Typography></Box>
       <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
         <Button component={Link} href="/admin/tps-settings" size="small">TPS Settings</Button>
         <Button component={Link} href="/admin/tps-reports" size="small">TPS Reports</Button>
@@ -115,7 +115,7 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
     {busy&&<LinearProgress/>}
     {error&&<Alert severity="error">{error}</Alert>}
     {message&&<Alert severity="success">{message}</Alert>}
-    {!view&&!busy&&invoiced&&!error&&<Typography variant="body2" color="text.secondary">Load the current assessment and source records. Loading does not save a score or refresh QuickBooks.</Typography>}
+    {!view&&!busy&&invoiced&&!error&&<Typography variant="body2" color="text.secondary">Scores save automatically after billing changes when policy and records permit. Load the current assessment; loading does not modify QuickBooks.</Typography>}
     {view&&result&&<>
       <Divider/>
       <Stack direction={{xs:'column',sm:'row'}} spacing={2} alignItems={{xs:'stretch',sm:'center'}}>
@@ -136,7 +136,7 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
       <Typography fontWeight={700}>Source metrics</Typography>
       <Box sx={{display:'grid',gridTemplateColumns:{xs:'1fr',sm:'repeat(2,minmax(0,1fr))',lg:'repeat(3,minmax(0,1fr))'},gap:1}}>{metrics.map(([label,value])=><Box key={label} sx={{border:1,borderColor:'divider',borderRadius:1,p:1.25,minWidth:0}}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography fontWeight={600}>{value}</Typography></Box>)}</Box>
       <Typography variant="caption" color="text.secondary">Revenue is billed, not collected or profit. Assessment loaded {dateText(loadedAt)}. QBO data last captured {dateText(view.invoiceSyncedAt)}. Use Refresh QBO Billing Data separately after invoice edits; reload TPS after any external changes.</Typography>
-      {canConfirm&&<><Divider/><Stack direction={{xs:'column',sm:'row'}} alignItems={{xs:'stretch',sm:'center'}} justifyContent="space-between" spacing={1}><Box><Typography fontWeight={700}>Manager target review</Typography><Typography variant="body2" color="text.secondary">Estimate: {view.input.estimateConfirmed?'Confirmed':'Not confirmed'} · No materials: {view.input.noMaterialsConfirmed?'Confirmed':'Not confirmed'}</Typography>{view.targetConfirmation&&<Typography variant="caption" color="text.secondary">Reviewed by {view.targetConfirmation.confirmedByName||'management'} on {dateText(view.targetConfirmation.confirmedAt)}. {view.targetConfirmation.note}</Typography>}</Box><Button variant="outlined" disabled={busy||sourceBusy} onClick={()=>{setEstimate(view.input.estimateConfirmed);setNoMaterials(view.input.noMaterialsConfirmed);setNote('');setReviewOpen(v=>!v);}}>{reviewOpen?'Cancel review':'Review scoring targets'}</Button></Stack>
+      {canConfirm&&<><Divider/><Stack direction={{xs:'column',sm:'row'}} alignItems={{xs:'stretch',sm:'center'}} justifyContent="space-between" spacing={1}><Box><Typography fontWeight={700}>Manager target review</Typography><Typography variant="body2" color="text.secondary">Estimate: {view.input.estimateConfirmed?'Accepted':'Review needed'} · No-materials evidence: {view.input.noMaterialsConfirmed?'Verified':'Not applicable / review if needed'}</Typography>{view.targetConfirmation&&<Typography variant="caption" color="text.secondary">Reviewed by {view.targetConfirmation.confirmedByName||'management'} on {dateText(view.targetConfirmation.confirmedAt)}. {view.targetConfirmation.note}</Typography>}</Box><Button variant="outlined" disabled={busy||sourceBusy} onClick={()=>{setEstimate(view.input.estimateConfirmed);setNoMaterials(view.input.noMaterialsConfirmed);setNote('');setReviewOpen(v=>!v);}}>{reviewOpen?'Cancel review':'Review scoring targets'}</Button></Stack>
         {reviewOpen&&<Paper variant="outlined" sx={{p:2}}><Stack spacing={1.5}>
           <Alert severity="info">Confirm the original recorded estimate only if it was a meaningful pre-work target. Do not set a target retrospectively to match actual hours. This review does not change the ticket estimate or invoice.</Alert>
           <FormControlLabel control={<Checkbox checked={estimate} disabled={busy||sourceBusy||(!estimateAvailable&&!estimate)} onChange={e=>setEstimate(e.target.checked)}/>} label={`Confirm recorded expected duration (${numeric(view.input.expectedHours,' hrs')})`}/>
@@ -147,7 +147,7 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
         </Stack></Paper>}
       </>}
       <Divider/>
-      {view.previousSnapshot?<Alert severity={view.previousSnapshot.stale?'warning':'info'}>Last saved snapshot: {view.previousSnapshot.status==='scored'&&view.previousSnapshot.score!==null?`${numeric(view.previousSnapshot.score)} / 100`:view.previousSnapshot.status||'Unknown'} · {dateText(view.previousSnapshot.calculatedAt)}. {view.previousSnapshot.stale?'Outdated: current sources or policy differ. Recalculate and save before reporting.':'Matches the server sources at the time of this assessment.'}</Alert>:<Typography variant="body2" color="text.secondary">No saved TPS snapshot yet.</Typography>}
+      {view.previousSnapshot?<Alert severity={view.previousSnapshot.stale?'warning':'info'}>Last saved snapshot: {view.previousSnapshot.status==='scored'&&view.previousSnapshot.score!==null?`${numeric(view.previousSnapshot.score)} / 100`:view.previousSnapshot.status||'Unknown'} · {dateText(view.previousSnapshot.calculatedAt)}. {view.previousSnapshot.stale?'Outdated saved snapshot: current assessment uses the latest available sources. Save manually if needed.':'Matches the server sources at the time of this assessment.'}</Alert>:<Typography variant="body2" color="text.secondary">No saved TPS snapshot yet.</Typography>}
       <Stack direction={{xs:'column',sm:'row'}} spacing={1} alignItems={{xs:'stretch',sm:'center'}}>
         <Button variant="contained" disabled={busy||sourceBusy||!canSave||reviewOpen} onClick={()=>void run('calculate_save')}>{view.previousSnapshot?.stale?'Recalculate & Save TPS':'Save TPS Snapshot'}</Button>
         <Typography variant="caption" color="text.secondary">{result.status==='scored'?'Save this verified assessment.': 'Only complete scored tickets receive a numeric overall score. Pending, provisional or excluded snapshots are recorded without a final score.'} No payroll or invoice changes.</Typography>

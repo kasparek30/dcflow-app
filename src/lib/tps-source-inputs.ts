@@ -6,14 +6,14 @@ const nonneg = (v: unknown): v is number => n(v) && v >= 0;
 export const validPolicy = (v: unknown): v is TPSPolicy => {
   if (!v || typeof v !== 'object') return false;
   const p = v as TPSPolicy;
-  return n(p.revenuePerCrewHourTarget) && p.revenuePerCrewHourTarget > 0 && p.revenuePerCrewHourTarget <= 100000 && nonneg(p.callbackPenalty) && p.callbackPenalty <= 20;
+  return nonneg(p.callbackPenalty) && p.callbackPenalty <= 20;
 };
 export function readTripHours(trips: Record<string, any>[]) {
-  let primary = 0, crew = 0, completed = 0, valid = true, noMaterials = true;
+  let primary = 0, crew = 0, completed = 0, primaryValid = true, crewValid = true, noMaterials = true;
   const warnings = new Set<string>();
   for (const t of trips) {
     if (t.active === false || t.status === 'cancelled') continue;
-    if (!['complete','completed'].includes(t.status)) { valid=false; noMaterials=false; warnings.add('Some linked trips are not complete.'); continue; }
+    if (!['complete','completed'].includes(t.status)) { primaryValid=false; crewValid=false; noMaterials=false; warnings.add('Some linked trips are not complete.'); continue; }
     completed++;
     const c = t.crewConfirmed || t.crew || {};
     const lead = c.primaryTechUid;
@@ -22,16 +22,32 @@ export function readTripHours(trips: Record<string, any>[]) {
     const h = t.crewHoursByUid;
     // This is the confirmed, rounded worked/payroll time stored by DCFlow's closeout.
     // Do not substitute the customer billable minimum or raw unapproved timer.
-    if (t.submittedHoursAuthoritative !== true || !nonneg(t.closeoutHours) || typeof lead !== 'string' || !lead || !h || typeof h !== 'object' || Array.isArray(h) || !nonneg(h[lead]) || [...members].some(uid=>!Object.prototype.hasOwnProperty.call(h,uid)||!nonneg(h[uid])) || Object.entries(h).some(([uid,v])=>!members.has(uid)||!nonneg(v)) || Math.abs(h[lead]-t.closeoutHours)>0.000001) {
-      valid=false; warnings.add('A trip lacks consistent authoritative primary and per-worker closeout hours.');
-    } else { primary += h[lead]; crew += Object.values(h as Record<string,number>).reduce((a,b)=>a+b,0); }
+    if (t.submittedHoursAuthoritative !== true || !nonneg(t.closeoutHours) || typeof lead !== 'string' || !lead || !h || typeof h !== 'object' || Array.isArray(h) || !nonneg(h[lead]) || Math.abs(h[lead]-t.closeoutHours)>0.000001) {
+      primaryValid=false; crewValid=false; warnings.add('A trip lacks consistent authoritative primary closeout hours.');
+    } else {
+      primary += h[lead];
+      if ([...members].some(uid=>!Object.prototype.hasOwnProperty.call(h,uid)||!nonneg(h[uid])) || Object.entries(h).some(([uid,v])=>!members.has(uid)||!nonneg(v))) {
+        crewValid=false; warnings.add('Per-worker hours are incomplete; informational revenue per employee-hour is unavailable.');
+      } else crew += Object.values(h as Record<string,number>).reduce((a,b)=>a+b,0);
+    }
     // Conservative: zero-material confirmation requires unambiguous closeout declarations.
     if (t.noMaterialsUsed !== true || (Array.isArray(t.materials) && t.materials.length>0) || String(t.manualMaterialsNotes || '').trim() || t.additionalMaterialsDeclaration === 'yes') noMaterials=false;
   }
-  if (!completed) { valid=false; noMaterials=false; warnings.add('No completed trips found.'); }
-  return {actualPrimaryHours:valid?primary:null, actualCrewHours:valid?crew:null, noMaterialsEvidence:noMaterials, warnings:[...warnings]};
+  if (!completed) { primaryValid=false; crewValid=false; noMaterials=false; warnings.add('No completed trips found.'); }
+  return {actualPrimaryHours:primaryValid?primary:null, actualCrewHours:primaryValid&&crewValid?crew:null, noMaterialsEvidence:noMaterials, warnings:[...warnings]};
 }
 export function readFinancialTotals(total: AllocationTotal | null): Pick<TPSInput,'netBilledLaborHours'|'netBilledLaborRevenue'|'billedMaterialRevenue'|'revenueExcludingTax'> {
   if (!total || ![total.laborMicros,total.laborCents,total.materialCents,total.revenueCents].every(Number.isSafeInteger)) return {netBilledLaborHours:null,netBilledLaborRevenue:null,billedMaterialRevenue:null,revenueExcludingTax:null};
   return {netBilledLaborHours:total.laborMicros/1e6,netBilledLaborRevenue:total.laborCents/100,billedMaterialRevenue:total.materialCents/100,revenueExcludingTax:total.revenueCents/100};
+}
+
+/** Existing forms default to 240 minutes, and field-created separate requests to 60.
+ * A non-default persisted positive duration is accepted as scheduling evidence,
+ * not proof of when the estimate was set. Management can review exceptions. */
+export function resolveEstimate(minutes: number | null, explicitReview: boolean | null): boolean {
+  if (!n(minutes) || minutes <= 0) return false;
+  return explicitReview !== null ? explicitReview : minutes !== 240 && minutes !== 60;
+}
+export function resolveNoMaterials(evidence: boolean, expectedSell: number | null, billedSell: number | null, verified: boolean, explicitReview: boolean | null): boolean {
+  return explicitReview !== false && evidence && (expectedSell === null || expectedSell === 0) && verified && billedSell === 0;
 }

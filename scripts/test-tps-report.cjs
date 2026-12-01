@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict'),path=require('node:path');
 const p=path.resolve(process.argv[2]);
 const {summarize,byLead,finalScore,dateBounds}=require(p),{calculateTPS}=require(path.join(path.dirname(p),'tps-score.js'));
-const policy={revenuePerCrewHourTarget:150,callbackPenalty:8};
+const policy={callbackPenalty:8};
 const base={eligibility:'billable',expectedHours:3,estimateConfirmed:true,actualPrimaryHours:2.5,actualCrewHours:5,billingStatus:'verified',netBilledLaborHours:3,netBilledLaborRevenue:450,expectedMaterialSell:100,billedMaterialRevenue:100,noMaterialsConfirmed:false,revenueExcludingTax:550,callbacks:[]};
 function row(id,over={},r={}){const input={...base,...over};return {ticketId:id,ticketCode:id,firstInvoicedAt:'2026-12-01T12:00:00.000Z',issue:'',primaryLeads:[{uid:'a',name:'A'}],input,result:calculateTPS(input,policy),policyVersion:'p',snapshot:'unsaved',error:null,calculatedAt:null,invoiceSyncedAt:null,...r};}
 let count=0;function test(n,f){f();count++;console.log('PASS',n);}
@@ -22,4 +22,5 @@ test('Central winter date range',()=>assert.deepEqual(dateBounds('2026-12-01','2
 test('Central spring DST transition',()=>assert.deepEqual(dateBounds('2026-03-08','2026-03-08'),{start:'2026-03-08T06:00:00.000Z',end:'2026-03-09T05:00:00.000Z'}));
 test('Central fall DST transition',()=>assert.deepEqual(dateBounds('2026-11-01','2026-11-01'),{start:'2026-11-01T05:00:00.000Z',end:'2026-11-02T06:00:00.000Z'}));
 test('reject invalid, reversed and overlong dates',()=>{assert.throws(()=>dateBounds('2026-02-30','2026-03-01'));assert.throws(()=>dateBounds('2026-12-02','2026-12-01'));assert.throws(()=>dateBounds('2025-01-01','2026-12-01'));});
+test('unrecovered hours never offset by another ticket rounded up',()=>{const s=summarize([row('a'),row('b',{actualPrimaryHours:14,actualCrewHours:14,netBilledLaborHours:10})],'p');assert.equal(s.unrecoveredHours,4);});
 console.log(`${count} report tests passed.`);

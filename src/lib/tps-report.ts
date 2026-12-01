@@ -10,6 +10,7 @@ export function finalScore(r:ReportRow,policyVersion:string|null):number|null {
 }
 export function summarize(rows:ReportRow[],policyVersion:string|null){
   let scored=0,scoreSum=0,provisional=0,pending=0,excluded=0,errors=0,stale=0,unsaved=0;
+  let unrecoveredHours=0;
   let revenue=0,crew=0,revenueCount=0,netHours=0,primary=0,laborCount=0,matActual=0,matExpected=0,matCount=0,callbacks=0,callbackKnown=0,callbackPending=0;
   for(const r of rows){
     const score=finalScore(r,policyVersion),i=r.input,m=r.result?.metrics;
@@ -18,12 +19,12 @@ export function summarize(rows:ReportRow[],policyVersion:string|null){
     if(r.error||!i||i.eligibility!=='billable'||r.policyVersion!==policyVersion)continue;
     if(i.billingStatus==='verified'){
       if(finite(i.revenueExcludingTax)&&finite(i.actualCrewHours)&&i.actualCrewHours>0){revenue+=i.revenueExcludingTax;crew+=i.actualCrewHours;revenueCount++;}
-      if(finite(i.netBilledLaborHours)&&finite(i.actualPrimaryHours)&&i.actualPrimaryHours>0){netHours+=i.netBilledLaborHours;primary+=i.actualPrimaryHours;laborCount++;}
+      if(finite(i.netBilledLaborHours)&&finite(i.actualPrimaryHours)&&i.actualPrimaryHours>0){netHours+=i.netBilledLaborHours;primary+=i.actualPrimaryHours;unrecoveredHours+=Math.max(0,i.actualPrimaryHours-i.netBilledLaborHours);laborCount++;}
       if(finite(i.billedMaterialRevenue)&&finite(i.expectedMaterialSell)&&i.expectedMaterialSell>0){matActual+=i.billedMaterialRevenue;matExpected+=i.expectedMaterialSell;matCount++;}
     }
     if(finite(m?.confirmedCallbacks)&&finite(m?.unresolvedCallbacks)){callbacks+=m.confirmedCallbacks;callbackPending+=m.unresolvedCallbacks;callbackKnown++;}
   }
-  return {count:rows.length,scored,average:scored?scoreSum/scored:null,provisional,pending,excluded,errors,stale,unsaved,revenue,crew,revenueCount,revenuePerCrewHour:crew?revenue/crew:null,laborCount,laborRealization:primary?netHours/primary:null,matCount,materialRecovery:matExpected?matActual/matExpected:null,callbacks,callbackKnown,callbackPending};
+  return {actualPrimaryHours:primary,netBilledLaborHours:netHours,unrecoveredHours,count:rows.length,scored,average:scored?scoreSum/scored:null,provisional,pending,excluded,errors,stale,unsaved,revenue,crew,revenueCount,revenuePerCrewHour:crew?revenue/crew:null,laborCount,laborRealization:primary?netHours/primary:null,matCount,materialRecovery:matExpected?matActual/matExpected:null,callbacks,callbackKnown,callbackPending};
 }
 export function byLead(rows:ReportRow[],policyVersion:string|null){
   const groups=new Map<string,{name:string;rows:ReportRow[]}>();
