@@ -6,8 +6,21 @@ const nonneg = (v: unknown): v is number => n(v) && v >= 0;
 export const validPolicy = (v: unknown): v is TPSPolicy => {
   if (!v || typeof v !== 'object') return false;
   const p = v as TPSPolicy;
-  return nonneg(p.callbackPenalty) && p.callbackPenalty <= 20;
+  return nonneg(p.callbackPenalty) && p.callbackPenalty <= 20 && nonneg(p.callbackReworkPenalty) && p.callbackReworkPenalty <= 20;
 };
+/** Service closeout retains net active minutes in timerElapsedMinutes separately
+ * from actualMinutes (which is rounded closeout hours * 60). Do not guess from
+ * scheduled, billed, payroll, or per-worker durations. Each trip counts once. */
+export function readNetCrewDuration(trips: Record<string, any>[]): number | null {
+  let minutes = 0, count = 0;
+  for (const t of trips) {
+    if (t.active === false || t.status === 'cancelled') continue;
+    if (!['complete','completed'].includes(t.status) || !n(t.timerElapsedMinutes) || t.timerElapsedMinutes <= 0) return null;
+    count++;
+    minutes += t.timerElapsedMinutes;
+  }
+  return count && Number.isFinite(minutes) ? minutes / 60 : null;
+}
 export function readTripHours(trips: Record<string, any>[]) {
   let primary = 0, crew = 0, completed = 0, primaryValid = true, crewValid = true, noMaterials = true;
   const warnings = new Set<string>();

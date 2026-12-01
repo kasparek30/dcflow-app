@@ -1,4 +1,5 @@
-// Callback management: no scoring or wage assumptions at this stage.
+// Callback management: separate net crew duration from employee labor hours.
+import { readNetCrewDuration } from "./tps-source-inputs";
 export const CALLBACK_DECISIONS = {
   unsure: "Pending review / unsure",
   original_work: "Attributable to original work",
@@ -6,7 +7,7 @@ export const CALLBACK_DECISIONS = {
   unrelated: "Unrelated issue",
 } as const;
 export type CallbackDecision = keyof typeof CALLBACK_DECISIONS;
-export type CallbackCost = { completedTrips: number; knownCrewHours: number; crewHoursComplete: boolean; knownMaterialCost: number; materialCostComplete: boolean; warnings: string[] };
+export type CallbackCost = { completedTrips: number; netCrewDurationHours: number | null; knownCrewHours: number; crewHoursComplete: boolean; knownMaterialCost: number; materialCostComplete: boolean; warnings: string[] };
 export type CallbackCase = { ticketId: string; code: string; issue: string; initialAttribution: string; note: string; decision: CallbackDecision; reviewNote: string; reviewedAt: string | null; reviewedByName: string | null; revision: string; cost: CallbackCost };
 export type CallbackView = { originalTicketId: string; originalCode: string; cases: CallbackCase[] };
 const num = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
@@ -56,5 +57,7 @@ export function summarizeCallbackTrips(trips: Record<string, any>[]): CallbackCo
     }
   }
   if (!completedTrips) { crewHoursComplete = materialCostComplete = false; warnings.add("No completed callback trips found."); }
-  return { completedTrips, knownCrewHours: Math.round(knownCrewHours * 10000)/10000, crewHoursComplete, knownMaterialCost: Math.round(knownMaterialCost * 100)/100, materialCostComplete, warnings: [...warnings] };
+  const netCrewDurationHours=readNetCrewDuration(trips);
+  if(netCrewDurationHours===null) warnings.add("Net crew timer duration is missing or incomplete; quality penalty may require review.");
+  return { completedTrips, netCrewDurationHours, knownCrewHours: Math.round(knownCrewHours * 10000)/10000, crewHoursComplete, knownMaterialCost: Math.round(knownMaterialCost * 100)/100, materialCostComplete, warnings: [...warnings] };
 }

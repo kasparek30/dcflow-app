@@ -1,13 +1,14 @@
 /** Phase 3A: pure, versioned TPS engine. No database, browser or Firebase dependencies. */
-export const TPS_ENGINE_VERSION = '6.1' as const;
+export const TPS_ENGINE_VERSION = '6.2' as const;
 export const TPS_WEIGHTS = { time: 25, labor: 30, materials: 25, quality: 20 } as const;
 export type TPSComponent = keyof typeof TPS_WEIGHTS;
 export type TPSStatus = 'scored' | 'provisional' | 'pending' | 'excluded';
 export type TPSPolicy = {
-  /** Configurable draft penalty per manager-confirmed original-work callback. */
+  /** Base points per confirmed original-work callback and points per 100% rework ratio. */
   callbackPenalty: number | null;
+  callbackReworkPenalty: number | null;
 };
-export type TPSCallback = { id: string; decision: 'original_work' | 'product_defect' | 'unrelated' | 'unsure' };
+export type TPSCallback = { id: string; decision: 'original_work' | 'product_defect' | 'unrelated' | 'unsure'; crewDurationHours: number | null };
 export type TPSInput = {
   eligibility: 'billable' | 'no_charge' | 'not_ready' | 'unknown';
   /** Confirmed job duration; unconfirmed defaults must never be scored. */
@@ -17,6 +18,8 @@ export type TPSInput = {
   actualPrimaryHours: number | null;
   /** All participating employees' confirmed hours, helpers included. */
   actualCrewHours: number | null;
+  /** Net recorded trip timer duration, summed once per completed trip; never employee or billable hours. */
+  actualCrewDurationHours: number | null;
   billingStatus: 'verified' | 'missing' | 'allocation_pending' | 'classification_pending';
   netBilledLaborHours: number | null;
   netBilledLaborRevenue: number | null;
@@ -38,7 +41,7 @@ export type TPSResult = {
   evaluatedMax: number;
   parts: TPSPart[];
   blockers: string[];
-  metrics: { timeEfficiency: number | null; laborRealization: number | null; materialRecovery: number | null; revenuePerCrewHour: number | null; confirmedCallbacks: number | null; unresolvedCallbacks: number | null };
+  metrics: { timeEfficiency: number | null; laborRealization: number | null; materialRecovery: number | null; revenuePerCrewHour: number | null; confirmedCallbacks: number | null; unresolvedCallbacks: number | null; reworkHours: number | null; reworkRatio: number | null; qualityPenalty: number | null };
 };
 const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const nonnegative = (x: unknown): x is number => finite(x) && x >= 0;
@@ -51,7 +54,7 @@ const decisions = new Set(['original_work','product_defect','unrelated','unsure'
 export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
   const parts: TPSPart[] = [];
   const blockers: string[] = [];
-  const metrics: TPSResult['metrics'] = { timeEfficiency: null, laborRealization: null, materialRecovery: null, revenuePerCrewHour: null, confirmedCallbacks: null, unresolvedCallbacks: null };
+  const metrics: TPSResult['metrics'] = { timeEfficiency: null, laborRealization: null, materialRecovery: null, revenuePerCrewHour: null, confirmedCallbacks: null, unresolvedCallbacks: null, reworkHours: null, reworkRatio: null, qualityPenalty: null };
   const add = (key: TPSComponent, points: number | null, reason: string, block = points === null) => {
     parts.push({ key, max: TPS_WEIGHTS[key], points, reason });
     if (block) blockers.push(reason);
@@ -101,11 +104,27 @@ export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
   }
   if (!Array.isArray(input.callbacks) || input.callbacks.some(c => !c || typeof c.id !== 'string' || !c.id.trim() || !decisions.has(c.decision)) || new Set(input.callbacks.map(c=>c.id)).size !== input.callbacks.length) add('quality',null,'Callback links/reviews are missing, invalid or duplicated.');
   else {
-    metrics.confirmedCallbacks = input.callbacks.filter(c=>c.decision==='original_work').length;
+    const attributable = input.callbacks.filter(c=>c.decision==='original_work');
+    metrics.confirmedCallbacks = attributable.length;
     metrics.unresolvedCallbacks = input.callbacks.filter(c=>c.decision==='unsure').length;
+    // Never substitute payroll, rounded closeout, billable hours or missing durations.
+    if (attributable.every(c=>positive(c.crewDurationHours))) {
+      const total = attributable.reduce((s,c)=>s+c.crewDurationHours!,0);
+      if (finite(total)) metrics.reworkHours = total;
+    }
+    if (metrics.reworkHours !== null && positive(input.actualCrewDurationHours)) metrics.reworkRatio = ratio(metrics.reworkHours,input.actualCrewDurationHours);
     if (metrics.unresolvedCallbacks > 0) add('quality',null,'One or more callbacks await management determination.');
-    else if (metrics.confirmedCallbacks > 0 && (!finite(policy.callbackPenalty) || policy.callbackPenalty < 0 || policy.callbackPenalty > 20)) add('quality',null,'Management must select a callback penalty between 0 and 20 points.');
-    else add('quality',round(Math.max(0,20 - (metrics.confirmedCallbacks === 0 ? 0 : metrics.confirmedCallbacks * (policy.callbackPenalty ?? 0)))),'20 points less the selected penalty per confirmed original-work callback; product defects and unrelated issues are not penalized.');
+    else if (!attributable.length) {
+      metrics.qualityPenalty=0;
+      add('quality',20,'No confirmed workmanship callbacks.');
+    } else if (metrics.reworkHours === null || metrics.reworkRatio === null) add('quality',null,'Original or attributable callback net trip timer duration is missing or invalid; review trip records.');
+    else if (!nonnegative(policy.callbackPenalty) || policy.callbackPenalty > 20 || !nonnegative(policy.callbackReworkPenalty) || policy.callbackReworkPenalty > 20) add('quality',null,'Management must approve both callback penalty weights (0–20 points each).');
+    else {
+      const deduction=Math.min(20,attributable.length*policy.callbackPenalty+metrics.reworkRatio*policy.callbackReworkPenalty);
+      const quality=round(20-deduction);
+      metrics.qualityPenalty=round(20-quality);
+      add('quality',quality,'20 points less the base penalty per confirmed workmanship callback and the rework-duration ratio penalty, capped at 20 deducted.');
+    }
   }
   // Deduplicate reasons, retaining their original order. No normalization of partial scores.
   blockers.splice(0,blockers.length,...new Set(blockers));

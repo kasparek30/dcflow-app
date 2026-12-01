@@ -13409,7 +13409,7 @@ async function handleStartTrip(trip: TripDoc) {
             {callbackSuccess ? <Alert severity="success">{callbackSuccess}</Alert> : null}
             {callbackView ? <>
               <Typography>Original ticket: <Link href={`/service-tickets/${callbackView.originalTicketId}`}>{callbackView.originalCode}</Link></Typography>
-              <Alert severity="info">Only confirmed original-work issues are candidates for a future quality penalty on the original ticket. No TPS points are calculated yet. Crew hours are recorded trip payroll hours, not billable hours; material costs are known used-material costs only. Labor dollars are not estimated.</Alert>
+              <Alert severity="info">Confirmed original-work callbacks reduce the original ticket’s TPS quality score using the approved base and rework-duration weights. Net crew duration counts each trip once; combined employee hours are payroll-related information only. Material costs are known used-material costs only.</Alert>
               {!callbackView.cases.length ? <Typography>No linked no-charge callbacks found.</Typography> : null}
               {callbackView.cases.map(c => {
                 const draft = callbackDraft[c.ticketId] ?? { decision: c.decision, note: c.reviewNote };
@@ -13419,7 +13419,8 @@ async function handleStartTrip(trip: TripDoc) {
                   {c.note ? <Typography variant="body2">Closeout note: {c.note}</Typography> : null}
                   <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
                     <Box><Typography variant="caption" color="text.secondary">Completed trips</Typography><Typography fontWeight={700}>{c.cost.completedTrips}</Typography></Box>
-                    <Box><Typography variant="caption" color="text.secondary">Known crew hours</Typography><Typography fontWeight={700}>{c.cost.knownCrewHours} hrs{c.cost.crewHoursComplete ? "" : " (partial)"}</Typography></Box>
+                    <Box><Typography variant="caption" color="text.secondary">Combined employee hours (known)</Typography><Typography fontWeight={700}>{c.cost.knownCrewHours} hrs{c.cost.crewHoursComplete ? "" : " (partial)"}</Typography></Box>
+                    <Box><Typography variant="caption" color="text.secondary">Net callback crew duration</Typography><Typography fontWeight={700}>{typeof c.cost.netCrewDurationHours === "number" ? `${c.cost.netCrewDurationHours.toFixed(2)} hrs` : "Not verified"}</Typography></Box>
                     <Box><Typography variant="caption" color="text.secondary">Known material cost</Typography><Typography fontWeight={700}>{manualInvoiceMoney(c.cost.knownMaterialCost)}{c.cost.materialCostComplete ? "" : " (partial)"}</Typography></Box>
                   </Stack>
                   {c.cost.warnings.length ? <Alert severity="warning">{c.cost.warnings.join(" ")}</Alert> : null}

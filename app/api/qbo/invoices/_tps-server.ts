@@ -2,14 +2,14 @@ import { RouteError, clean, finite, hash, validId, normalizeInvoice } from './_b
 import { allocationFingerprint, allocationRows } from './_allocation-server';
 import { calculateAllocation, type AllocationTotal } from '../../../../src/lib/tps-invoice-allocation';
 import { calculateTPS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSCallback } from '../../../../src/lib/tps-score';
-import { validPolicy, readTripHours, readFinancialTotals, resolveEstimate, resolveNoMaterials } from '../../../../src/lib/tps-source-inputs';
+import { validPolicy, readTripHours, readNetCrewDuration, readFinancialTotals, resolveEstimate, resolveNoMaterials } from '../../../../src/lib/tps-source-inputs';
 import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
 import { getQboCookieValues } from '../_lib';
 type Actor = {uid:string; role:string; name:string};
 const manage = (role:unknown) => role==='admin'||role==='manager';
 const ver = (s:FirebaseFirestore.DocumentSnapshot) => s.updateTime ? `${s.updateTime.seconds}:${s.updateTime.nanoseconds}` : 'missing';
 const revisions = (docs:FirebaseFirestore.DocumentSnapshot[]) => docs.map(d=>({path:d.ref.path,revision:ver(d)})).sort((a,b)=>a.path.localeCompare(b.path));
-const emptyPolicy:TPSPolicy = {callbackPenalty:null};
+const emptyPolicy:TPSPolicy = {callbackPenalty:null,callbackReworkPenalty:null};
 const actions = ['settings_view','save_settings','ticket_view','confirm_targets','calculate_save'];
 const biller = (role:unknown) => manage(role)||role==='dispatcher'||role==='billing';
 export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any) {
@@ -36,14 +36,14 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const policySnap=await tx.get(policyRef);
     const savedPolicy=policySnap.data();
     const approved=!!savedPolicy&&savedPolicy.engineVersion===TPS_ENGINE_VERSION&&validPolicy(savedPolicy.policy);
-    const policy:TPSPolicy=approved?{callbackPenalty:savedPolicy!.policy.callbackPenalty}:emptyPolicy;
+    const policy:TPSPolicy=approved?{callbackPenalty:savedPolicy!.policy.callbackPenalty,callbackReworkPenalty:savedPolicy!.policy.callbackReworkPenalty}:emptyPolicy;
     const policyVersion=approved?clean(savedPolicy!.policyVersion):null;
     if (settingsAction) {
-      if (action==='settings_view') return {ok:true,policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION,previousCallbackPenalty:validPolicy(savedPolicy?.policy)?savedPolicy!.policy.callbackPenalty:null};
+      if (action==='settings_view') return {ok:true,policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
       if (body.revision!==ver(policySnap)) throw new RouteError(409,'Settings changed. Reload before saving.');
-      const next:TPSPolicy={callbackPenalty:finite(body.callbackPenalty)};
+      const next:TPSPolicy={callbackPenalty:finite(body.callbackPenalty),callbackReworkPenalty:finite(body.callbackReworkPenalty)};
       const note=clean(body.note);
-      if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve a 0–20 point callback penalty and enter an approval note.');
+      if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve both callback weights (0–20 points each) and enter an approval note.');
       const now=new Date().toISOString(), audit=policyRef.collection('history').doc();
       const data={schemaVersion:1,engineVersion:TPS_ENGINE_VERSION,policy:next,policyVersion:audit.id,approvedAt:now,approvedByUid:actor.uid,approvedByName:actor.name,approvalNote:note};
       tx.set(policyRef,data);tx.create(audit,data);return {ok:true,policyVersion:audit.id};
@@ -58,6 +58,7 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const tripDocs=tripSnap.docs;
     const sources:FirebaseFirestore.DocumentSnapshot[]=[ticketSnap,recordSnap,targetSnap,policySnap,...tripDocs];
     const hours=readTripHours(tripDocs.map(d=>d.data()));
+    const actualCrewDurationHours=readNetCrewDuration(tripDocs.map(d=>d.data()));
     const warnings=[...hours.warnings];
     const customerId=clean(t.customerId);
     const closed=t.active!==false&&t.status==='invoiced'&&t.billing?.status==='invoiced'&&validId(customerId);
@@ -106,6 +107,7 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
       }
     }
     let callbacks:TPSCallback[]|null=[];
+    let remainingCallbackTrips=200;
     const cbRecords=await tx.get(db.collection('ticketBillingRecords').where('originalTicketId','==',ticketId).limit(51));
     sources.push(...cbRecords.docs);
     if (cbRecords.size>50) {callbacks=null;warnings.push('More than 50 linked callbacks; review required.');}
@@ -115,12 +117,27 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
       sources.push(cbSnap,reviewSnap);
       const cb=cbSnap.data(), review=reviewSnap.data();
       if (id===ticketId||cr.ticketId!==id||cr.method!=='no_charge'||cr.invoiceRecordId!==null||cr.actualRevenue!==0||cr.noChargeReason!=='callback'||cr.customerId!==customerId||!cb||cb.active===false||cb.customerId!==customerId||cb.status!=='invoiced'||cb.billing?.status!=='invoiced'||cb.manualCloseout?.method!=='no_charge'||cb.manualCloseout?.reason!=='callback'||cb.manualCloseout?.originalTicketId!==ticketId|| (review&&(review.originalTicketId!==ticketId||review.callbackTicketId!==id||review.customerId!==customerId||!Object.prototype.hasOwnProperty.call(CALLBACK_DECISIONS,review.decision)))) {callbacks=null;warnings.push('A callback link or review is inconsistent.');}
-      else if(callbacks) callbacks.push({id,decision:review?.decision??'unsure'});
+      else if(callbacks) {
+        const decision=review?.decision??'unsure';
+        let crewDurationHours:number|null=null;
+        if(decision==='original_work') {
+          // Bound reads per assessment; never use a partial duration to award points.
+          const limit=Math.min(100,remainingCallbackTrips);
+          if(limit>0){
+            const cbTrips=await tx.get(db.collection('trips').where('link.serviceTicketId','==',id).limit(limit+1));
+            sources.push(...cbTrips.docs);
+            remainingCallbackTrips=Math.max(0,remainingCallbackTrips-cbTrips.size);
+            if(cbTrips.size<=limit) crewDurationHours=readNetCrewDuration(cbTrips.docs.map(d=>d.data()));
+          }
+          if(crewDurationHours===null)warnings.push(`Callback ${id}: complete net timer duration is unavailable or exceeds the assessment read limit.`);
+        }
+        callbacks.push({id,decision,crewDurationHours});
+      }
     }
     if (callbacks) callbacks.sort((a,b)=>a.id.localeCompare(b.id));
     const financial=readFinancialTotals(totals);
     const noMaterialsConfirmed=resolveNoMaterials(hours.noMaterialsEvidence,expectedSell,financial.billedMaterialRevenue,billingStatus==='verified',targetValid&&typeof target?.noMaterialsConfirmed==='boolean'?target.noMaterialsConfirmed:null);
-    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,billingStatus,...financial,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
+    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,actualCrewDurationHours,billingStatus,...financial,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
     const result=calculateTPS(input,policy);
     // Require explicit policy approval even when no attributable callbacks exist.
     if (!approved&&result.status==='scored') {result.status='provisional';result.score=null;result.blockers.push('Management must approve scoring settings.');}

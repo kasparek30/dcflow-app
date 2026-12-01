@@ -1,0 +1,27 @@
+// Run from repo root. Uses TypeScript and in-memory Firestore fakes, no credentials.
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),ts=require('typescript');
+const root=path.resolve(__dirname,'..');
+function load(file,deps){const filename=path.join(root,file);const {outputText}=ts.transpileModule(fs.readFileSync(filename,'utf8'),{fileName:filename,compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}});const m={exports:{}};new Function('require','module','exports',outputText)(id=>{if(!(id in deps))throw Error('Unexpected dependency '+id);return deps[id];},m,m.exports);return m.exports;}
+const score=load('src/lib/tps-score.ts',{}),inputs=load('src/lib/tps-source-inputs.ts',{});
+const clean=x=>typeof x==='string'?x.trim():'';const validId=x=>typeof x==='string'&&/^[\w-]+$/.test(x);const finite=x=>typeof x==='number'&&Number.isFinite(x)?x:null;
+const hash=x=>require('node:crypto').createHash('sha256').update(JSON.stringify(x)).digest('hex');
+const {handleTPS}=load('app/api/qbo/invoices/_tps-server.ts',{'./_billing-shared':{clean,validId,finite,hash,RouteError:class extends Error{constructor(status,message){super(message);this.status=status;} }},'./_allocation-server':{},'../../../../src/lib/tps-invoice-allocation':{},'../../../../src/lib/tps-score':score,'../../../../src/lib/tps-source-inputs':inputs,'../../../../src/lib/tps-callbacks':{CALLBACK_DECISIONS:{original_work:1,product_defect:1,unrelated:1,unsure:1}},'../_lib':{getQboCookieValues:async()=>({realmId:null})}});
+const actor={uid:'manager',role:'manager',name:'Manager'};
+const data=new Map(),revs=new Map();let seq=0;
+function put(p,v){data.set(p,v);revs.set(p,++seq);}
+const ref=p=>({path:p,id:p.split('/').at(-1),collection:n=>collection(p+'/'+n)});
+const snap=p=>({id:p.split('/').at(-1),ref:ref(p),exists:data.has(p),data:()=>data.get(p),updateTime:data.has(p)?{seconds:revs.get(p),nanoseconds:0}:null});
+function collection(p){return {doc:id=>ref(p+'/'+(id??'new')),where:(field,op,value)=>({limit:n=>({query:p,field,value,limit:n})})};}
+const db={collection,runTransaction:async f=>f({get:async r=>{if(r.path)return snap(r.path);const docs=[...data.keys()].filter(p=>p.startsWith(r.query+'/')&&p.split('/').length===r.query.split('/').length+1&&r.field.split('.').reduce((v,k)=>v?.[k],data.get(p))===r.value).slice(0,r.limit).map(snap);return {docs,size:docs.length};}})};
+const closed={active:true,status:'invoiced',billing:{status:'invoiced'},customerId:'customer'};
+const trip=(id,minutes,employeeHours)=>({status:'complete',link:{serviceTicketId:id},timerElapsedMinutes:minutes,submittedHoursAuthoritative:true,closeoutHours:employeeHours,crewConfirmed:{primaryTechUid:'p',helperUid:'h'},crewHoursByUid:{p:employeeHours,h:employeeHours},noMaterialsUsed:true});
+put('users/manager',{active:true,role:'manager'});put('tpsSettings/current',{engineVersion:'6.2',policy:{callbackPenalty:2,callbackReworkPenalty:10},policyVersion:'policy'});
+put('serviceTickets/orig',{...closed,estimatedDurationMinutes:480});put('ticketBillingRecords/orig',{ticketId:'orig',customerId:'customer',method:'qbo_created'});put('trips/original',trip('orig',480,8));
+function callback(id,minutes,decision){put('serviceTickets/'+id,{...closed,manualCloseout:{method:'no_charge',reason:'callback',originalTicketId:'orig'}});put('ticketBillingRecords/'+id,{ticketId:id,customerId:'customer',method:'no_charge',invoiceRecordId:null,actualRevenue:0,noChargeReason:'callback',originalTicketId:'orig'});put('callbackReviews/'+id,{callbackTicketId:id,originalTicketId:'orig',customerId:'customer',decision});put('trips/'+id,trip(id,minutes,1));}
+callback('cb1',60,'original_work');callback('defect',600,'product_defect');
+const view=async()=> (await handleTPS(db,actor,{action:'ticket_view',ticketId:'orig'})).view;
+(async()=>{const a=await view();assert.equal(a.result.metrics.qualityPenalty,3.25);assert.equal(a.input.actualCrewDurationHours,8);assert.equal(a.input.actualCrewHours,16);assert.equal(a.result.metrics.reworkHours,1);assert.ok(a.input.callbacks.some(c=>c.id==='defect'&&c.crewDurationHours===null));console.log('PASS confirmed callbacks use raw linked trip timer, exclude product defect');
+put('tpsScores/orig',{sourceRevision:a.revision,snapshotId:'old'});put('trips/cb1',trip('cb1',120,2));const b=await view();assert.equal(b.result.metrics.qualityPenalty,4.5);assert.equal(b.previousSnapshot.stale,true);assert.notEqual(a.revision,b.revision);console.log('PASS callback timer change invalidates prior snapshot');
+callback('cb2',60,'unsure');const c=await view();assert.equal(c.result.parts.find(p=>p.key==='quality').points,null);console.log('PASS unresolved callback prevents final quality');
+put('callbackReviews/cb2',{callbackTicketId:'cb2',originalTicketId:'orig',customerId:'customer',decision:'original_work'});put('trips/cb2',trip('cb2',undefined,1));const d=await view();assert.equal(d.result.metrics.reworkHours,null);assert.equal(d.result.parts.find(p=>p.key==='quality').points,null);console.log('PASS missing timer cannot award a complete score');
+console.log('4 weighted callback server mock checks passed.');})().catch(e=>{console.error(e);process.exitCode=1;});
