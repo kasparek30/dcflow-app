@@ -62,7 +62,7 @@ import DispatchAvailabilityPlanner, {
   type TripTimeWindow,
 } from "../../../components/DispatchAvailabilityPlanner";
 import { useAuthContext } from "../../../src/context/auth-context";
-import { db } from "../../../src/lib/firebase";
+import { auth, db } from "../../../src/lib/firebase";
 import { reserveNextServiceTicketNumber } from "../../../src/lib/purchase-orders";
 import { normalizeCompanyHoliday } from "../../../src/lib/trip-availability";
 import type { ServiceAddress } from "../../../src/types/customer";
@@ -1012,24 +1012,12 @@ function analyzeMemberAvailability(args: {
 export default function NewServiceTicketPage() {
   const router = useRouter();
   const theme = useTheme();
-  const { appUser } = useAuthContext();
+  const { appUser, authUser, loading: authLoading } = useAuthContext();
 
   const canDispatch =
     appUser?.role === "admin" ||
     appUser?.role === "dispatcher" ||
     appUser?.role === "manager";
-
-  function getCurrentAuditName() {
-    return (
-      String(
-        (appUser as any)?.displayName || (appUser as any)?.email || "",
-      ).trim() || null
-    );
-  }
-
-  function getCurrentAuditRole() {
-    return appUser?.role || null;
-  }
 
   const initialBusinessDate = useMemo(
     () => firstBusinessDayOnOrAfter(isoTodayLocal()),
@@ -1967,6 +1955,30 @@ export default function NewServiceTicketPage() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (saving) return;
+
+    // The actor must be the signed-in DCFlow user, never the assigned crew.
+    const auditUid = safeStr(authUser?.uid);
+    const auditRole = safeStr(appUser?.role);
+    const matchingProfile = employeeProfiles.find(
+      (profile) => safeStr(profile.userUid) === auditUid,
+    );
+    const auditName = [
+      appUser?.displayName,
+      matchingProfile?.displayName,
+      authUser?.displayName,
+      authUser?.email,
+      appUser?.email,
+    ].map(safeStr).find((name) => name && ![
+      "system", "system / legacy", "dc flow", "dcflow", "unknown", "unknown creator",
+    ].includes(name.toLowerCase()));
+
+    if (authLoading || !appUser || appUser.active === false || !auditUid ||
+        safeStr(appUser.uid) !== auditUid || auth.currentUser?.uid !== auditUid ||
+        !auditName || !auditRole) {
+      setError("Your signed-in DCFlow identity could not be verified. Please refresh or sign in again before creating a service ticket.");
+      return;
+    }
 
     if (!selectedCustomer) {
       setError("Please search for and select a customer.");
@@ -2086,9 +2098,6 @@ export default function NewServiceTicketPage() {
 
     try {
       const timestamp = nowIso();
-      const auditName = getCurrentAuditName();
-      const auditRole = getCurrentAuditRole();
-      const auditUid = appUser?.uid || null;
       const estimatedDurationMinutes = Math.round(hours * 60);
       const ticketNumberInfo = await reserveNextServiceTicketNumber(db);
 
@@ -2213,7 +2222,7 @@ export default function NewServiceTicketPage() {
         ],
         createdAt: timestamp,
         createdByUid: auditUid,
-        createdByName: auditName || "System",
+        createdByName: auditName,
         createdByRole: auditRole,
       });
 
@@ -2330,11 +2339,14 @@ export default function NewServiceTicketPage() {
           ].filter(Boolean),
           createdAt: timestamp,
           createdByUid: auditUid,
-          createdByName: auditName || "System",
+          createdByName: auditName,
           createdByRole: auditRole,
         });
       }
 
+      if (auth.currentUser?.uid !== auditUid) {
+        throw new Error("Your sign-in changed while preparing this ticket. Please sign in again and retry.");
+      }
       await batch.commit();
 
       router.push(`/service-tickets/${ticketRef.id}`);
@@ -4008,6 +4020,7 @@ export default function NewServiceTicketPage() {
                           variant="contained"
                           disabled={
                             saving ||
+                            authLoading ||
                             quickAddSaving ||
                             availabilityLoading ||
                             Boolean(serviceAddressGuardMessage)

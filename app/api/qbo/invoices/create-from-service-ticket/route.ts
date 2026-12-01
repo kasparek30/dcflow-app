@@ -6,6 +6,10 @@ import {
   getQboCookieValues,
 } from "../../_lib";
 import { adminDb } from "../../admin-db";
+import { randomUUID } from "node:crypto";
+import { RouteError, clean, finite, hash, validId, requireBillingUser, normalizeInvoice } from "../_billing-shared";
+
+export const runtime = "nodejs";
 
 const QBO_LABOR_ITEM_LABEL = "Labor N/T";
 const QBO_LABOR_ITEM_ID_OVERRIDE = "7";
@@ -36,11 +40,6 @@ type QboInvoiceLite = {
     CreateTime?: string;
   };
 };
-
-function safeNumber(n: unknown, fallback = 0) {
-  const v = typeof n === "number" ? n : Number(n);
-  return Number.isFinite(v) ? v : fallback;
-}
 
 function normalize(value: unknown) {
   return String(value ?? "")
@@ -305,130 +304,71 @@ async function getNextInvoiceDocNumber(realmId: string) {
   );
 }
 
+// Phase 1B.2: create QBO invoice and persist a single canonical snapshot.
+// A private lock prevents duplicate invoices after an ambiguous external write.
 export async function POST(req: Request) {
-  const db = adminDb();
+  let db: FirebaseFirestore.Firestore | null = null;
   let ticketRef: FirebaseFirestore.DocumentReference | null = null;
-  let existingBilling: any = null;
-
+  let lockRef: FirebaseFirestore.DocumentReference | null = null;
+  const attemptId = randomUUID();
+  let reserved = false;
+  let postMayHaveSucceeded = false;
+  let knownInvoiceId: string | null = null;
+  let nextDocNumber = "";
   try {
+    const store = adminDb();
+    db = store;
+    const actor = await requireBillingUser(req, store);
     const { realmId } = await getQboCookieValues();
-    if (!realmId) {
-      return NextResponse.json(
-        { error: "Not connected to QuickBooks (missing realmId)." },
-        { status: 400 }
-      );
-    }
-
-    const body = await req.json().catch(() => ({}));
-    const serviceTicketId = String(body?.serviceTicketId || "").trim();
-
-    if (!serviceTicketId) {
-      return NextResponse.json(
-        { error: "Missing required field: serviceTicketId" },
-        { status: 400 }
-      );
-    }
-
-    ticketRef = db.collection("serviceTickets").doc(serviceTicketId);
-    const ticketSnap = await ticketRef.get();
-
-    if (!ticketSnap.exists) {
-      return NextResponse.json(
-        { error: "Service ticket not found." },
-        { status: 404 }
-      );
-    }
-
-    const ticket = ticketSnap.data() || {};
-    existingBilling = (ticket.billing || {}) as any;
-
-    if (String(existingBilling.status || "").trim() !== "ready_to_bill") {
-      return NextResponse.json(
-        {
-          error: `Ticket billing status must be "ready_to_bill". Current: ${
-            String(existingBilling.status || "").trim() || "unset"
-          }`,
-        },
-        { status: 400 }
-      );
-    }
-
-    const customerId = String(ticket.customerId || "").trim();
-    if (!customerId) {
-      return NextResponse.json(
-        { error: "Ticket is missing customerId." },
-        { status: 400 }
-      );
-    }
-
-    const customerRef = db.collection("customers").doc(customerId);
-    const customerSnap = await customerRef.get();
-
-    if (!customerSnap.exists) {
-      return NextResponse.json(
-        { error: "Customer not found." },
-        { status: 404 }
-      );
-    }
-
-    const customer = customerSnap.data() || {};
-    const qboCustomerId = String(customer.qboCustomerId || "").trim();
-
-    if (!qboCustomerId) {
-      return NextResponse.json(
-        {
-          error:
-            "Customer is missing qboCustomerId. Import/link the QBO customer first.",
-        },
-        { status: 400 }
-      );
-    }
-
-    const laborHours = safeNumber(existingBilling?.labor?.totalHours, 0);
-    if (laborHours <= 0) {
-      return NextResponse.json(
-        { error: "Billing packet labor.totalHours must be greater than 0." },
-        { status: 400 }
-      );
-    }
-
-    const materialsSummary =
-      String(existingBilling.materialsSummary || "").trim() ||
-      buildMaterialsSummaryFromLines(existingBilling.materials || []);
-
-    const materialsAmount = safeNumber(existingBilling.materialsAmount, 0);
-
-    if (materialsAmount > 0 && !materialsSummary) {
-      return NextResponse.json(
-        {
-          error:
-            "Materials Amount is greater than 0, but Materials Summary is blank.",
-        },
-        { status: 400 }
-      );
-    }
-
+    if (!realmId) throw new RouteError(409, "QuickBooks is not connected.");
+    const body = await req.json().catch(() => null);
+    const serviceTicketId = clean(body?.serviceTicketId);
+    if (!validId(serviceTicketId)) throw new RouteError(400, "Missing or invalid serviceTicketId.");
+    const ref = store.collection("serviceTickets").doc(serviceTicketId);
+    const lock = store.collection("qboInvoiceCreationLocks").doc(serviceTicketId);
+    const recordRef = store.collection("ticketBillingRecords").doc(serviceTicketId);
+    ticketRef = ref;
+    lockRef = lock;
+    const actorRef = store.collection("users").doc(actor.uid);
+    // All preconditions and the creation reservation are checked atomically.
+    const prep = await store.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const liveLock = await tx.get(lock);
+      const record = await tx.get(recordRef);
+      const liveActor = (await tx.get(actorRef)).data();
+      const ticket = snap.data();
+      if (!ticket) throw new RouteError(404, "Service ticket not found.");
+      if (!liveActor || (liveActor.active ?? true) !== true || !["admin", "manager", "dispatcher", "billing"].includes(liveActor.role)) throw new RouteError(403, "Billing access is no longer available.");
+      if (liveLock.exists) throw new RouteError(409, "An earlier invoice creation is in progress or needs review. Do not create another invoice. Check QuickBooks and link the existing invoice if one was created.");
+      if (record.exists || ticket.active === false || ticket.status !== "completed" || !["ready_to_bill", "invoice_failed"].includes(ticket.billing?.status) || ticket.billing?.qboInvoiceId) throw new RouteError(409, "Complete the ticket and set Ready to Bill before creating an invoice. Already invoiced tickets cannot be billed again.");
+      const customerId = clean(ticket.customerId);
+      if (!validId(customerId)) throw new RouteError(409, "Ticket has no valid customer.");
+      const customerRef = store.collection("customers").doc(customerId);
+      const customer = (await tx.get(customerRef)).data();
+      const qboCustomerId = String(customer?.qboCustomerId ?? "").trim();
+      if (!qboCustomerId) throw new RouteError(409, "Customer is missing qboCustomerId. Import/link the QBO customer first.");
+      const tripSnap = await tx.get(store.collection("trips").where("link.serviceTicketId", "==", serviceTicketId));
+      if (tripSnap.docs.some(d => d.data().active !== false && ["planned", "in_progress"].includes(String(d.data().status)))) throw new RouteError(409, "Finish or cancel open trips before creating an invoice.");
+      const existingBilling = ticket.billing;
+      const laborHours = finite(existingBilling?.labor?.totalHours);
+      if (laborHours === null || laborHours <= 0) throw new RouteError(400, "Billing packet labor.totalHours must be greater than zero.");
+      const materialValue = existingBilling.materialsAmount;
+      const materialsAmount = materialValue == null ? 0 : finite(materialValue);
+      if (materialsAmount === null || materialsAmount < 0) throw new RouteError(400, "Materials amount must be blank or a nonnegative number.");
+      const materialsSummary = String(existingBilling.materialsSummary || "").trim() || buildMaterialsSummaryFromLines(existingBilling.materials || []);
+      if (materialsAmount > 0 && !materialsSummary) throw new RouteError(400, "Enter a materials summary before creating the invoice.");
+      const creatingAt = nowIso();
+      tx.create(lock, { attemptId, state: "preparing", realmId, customerId, qboCustomerId, createdAt: creatingAt, createdByUid: actor.uid });
+      tx.update(ref, { "billing.status": "creating_invoice", "billing.invoiceError": null, "billing.updatedAt": creatingAt, updatedAt: creatingAt });
+      return { ticket, existingBilling, customerId, customerRef, qboCustomerId, laborHours, materialsAmount, materialsSummary };
+    });
+    reserved = true;
+    const { ticket, existingBilling, customerId, customerRef, qboCustomerId, laborHours, materialsAmount, materialsSummary } = prep;
     const resolutionNotes = String(existingBilling.resolutionNotes || "").trim();
     const workNotes = String(existingBilling.workNotes || "").trim();
     const issueSummary = String(ticket.issueSummary || "").trim();
 
-    const creatingAt = nowIso();
-    const creatingBilling = {
-      ...existingBilling,
-      status: "creating_invoice",
-      invoiceError: null,
-      updatedAt: creatingAt,
-    };
-
-    await ticketRef.set(
-      {
-        billing: creatingBilling,
-        updatedAt: creatingAt,
-      },
-      { merge: true }
-    );
-
-    const nextDocNumber = await getNextInvoiceDocNumber(realmId);
+    nextDocNumber = await getNextInvoiceDocNumber(realmId);
 
     const { laborItemId, laborItemName, laborUnitPrice } =
       await getLaborItemAndRate(realmId);
@@ -502,125 +442,133 @@ export async function POST(req: Request) {
       Line: lines,
     };
 
-    const base = getQboApiBaseUrl();
-    const url = `${base}/v3/company/${realmId}/invoice`;
-
-    const { res, body: qboBody, intuitTid, attempt } =
-      await qboFetchWithAutoRefresh(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(invoicePayload),
-      });
-
-    if (!res.ok) {
-      const failedAt = nowIso();
-      const invoiceError =
-        qboBody?.Fault?.Error?.[0]?.Message ||
-        qboBody?.fault?.error?.[0]?.message ||
-        "QBO invoice create failed.";
-
-      const failedBilling = {
-        ...creatingBilling,
-        status: "invoice_failed",
-        invoiceSource: "qbo",
-        invoiceError,
-        updatedAt: failedAt,
-      };
-
-      await ticketRef.set(
-        {
-          billing: failedBilling,
-          updatedAt: failedAt,
-        },
-        { merge: true }
-      );
-
-      return NextResponse.json(
-        {
-          ok: false,
-          error: invoiceError,
-          status: res.status,
-          intuit_tid: intuitTid || "",
-          attempt: attempt || "original",
-          qboBody,
-          payloadSent: invoicePayload,
-        },
-        { status: 500 }
-      );
-    }
-
-    const qboInvoice = qboBody?.Invoice || qboBody;
-    const qboInvoiceId = String(qboInvoice?.Id || "").trim();
-    const qboDocNumber = String(qboInvoice?.DocNumber || nextDocNumber).trim();
-
-    if (!qboInvoiceId) {
-      throw new Error("QBO returned success but no Invoice.Id was found.");
-    }
-
-    const qboInvoiceUrl = `https://qbo.intuit.com/app/invoice?txnId=${qboInvoiceId}`;
-    const syncedAt = nowIso();
-
-    const nextBilling = {
-      ...creatingBilling,
-      status: "invoiced",
-      invoiceSource: "qbo",
-      qboInvoiceId,
-      qboDocNumber: qboDocNumber || null,
-      qboInvoiceUrl,
-      qboSyncedAt: syncedAt,
-      qboInvoiceStatus: "created",
-      invoiceError: null,
-      updatedAt: syncedAt,
-    };
-
-    await ticketRef.set(
-      {
-        status: "invoiced",
-        billing: nextBilling,
-        updatedAt: syncedAt,
-      },
-      { merge: true }
-    );
-
-    return NextResponse.json({
-      ok: true,
-      message: "Invoice created in QBO.",
-      serviceTicketId,
-      qboInvoiceId,
-      qboDocNumber: qboDocNumber || null,
-      qboInvoiceUrl,
-      updatedAt: syncedAt,
-      updatedTicketStatus: "invoiced",
-      updatedBilling: nextBilling,
-      intuit_tid: intuitTid || "",
-      attempt: attempt || "original",
+    // Recheck the inputs just before the external write. Once posting starts,
+    // a network or database failure must not automatically release the lock.
+    await store.runTransaction(async tx => {
+      const live = (await tx.get(ref)).data();
+      const currentLock = (await tx.get(lock)).data();
+      const customer = (await tx.get(customerRef)).data();
+      const user = (await tx.get(actorRef)).data();
+      const currentRecord = await tx.get(recordRef);
+      if (!user || (user.active ?? true) !== true || !["admin", "manager", "dispatcher", "billing"].includes(user.role)) throw new RouteError(403, "Billing access is no longer available.");
+      if (!live || live.active === false || live.status !== "completed" || live.billing?.status !== "creating_invoice" || currentLock?.attemptId !== attemptId || currentRecord.exists ||
+          live.customerId !== customerId || String(customer?.qboCustomerId ?? "").trim() !== qboCustomerId ||
+          finite(live.billing?.labor?.totalHours) !== laborHours || (live.billing?.materialsAmount ?? null) !== (existingBilling.materialsAmount ?? null) ||
+          (String(live.billing?.materialsSummary || "").trim() || buildMaterialsSummaryFromLines(live.billing?.materials || [])) !== materialsSummary ||
+          String(live.billing?.resolutionNotes || "").trim() !== resolutionNotes || String(live.billing?.workNotes || "").trim() !== workNotes || String(live.issueSummary || "").trim() !== issueSummary) {
+        throw new RouteError(409, "Ticket or billing details changed. Refresh and review before creating an invoice.");
+      }
+      const trips = await tx.get(store.collection("trips").where("link.serviceTicketId", "==", serviceTicketId));
+      if (trips.docs.some(d => d.data().active !== false && ["planned", "in_progress"].includes(String(d.data().status)))) throw new RouteError(409, "An open trip was added. Finish or cancel it before billing.");
+      tx.update(lock, { state: "posting", docNumber: nextDocNumber, postingAt: nowIso() });
     });
-  } catch (err: unknown) {
-    if (ticketRef && existingBilling) {
-      const failedAt = nowIso();
-      const message =
-        err instanceof Error ? err.message : "Invoice create failed.";
-
-      await ticketRef.set(
-        {
-          billing: {
-            ...existingBilling,
-            status: "invoice_failed",
-            invoiceSource: "qbo",
-            invoiceError: message,
-            updatedAt: failedAt,
-          },
-          updatedAt: failedAt,
-        },
-        { merge: true }
-      );
+    postMayHaveSucceeded = true;
+    const url = `${getQboApiBaseUrl()}/v3/company/${encodeURIComponent(realmId)}/invoice`;
+    const { res, body: qboBody } = await qboFetchWithAutoRefresh(url, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(invoicePayload),
+    });
+    if (!res.ok) {
+      // Only a definite QBO validation rejection is considered safe to retry.
+      if (res.status === 400 && Array.isArray(qboBody?.Fault?.Error) && qboBody.Fault.Error.length && !qboBody?.Invoice?.Id) {
+        postMayHaveSucceeded = false;
+        throw new RouteError(422, "QuickBooks rejected the invoice. Review the billing details or QuickBooks settings before retrying.");
+      }
+      throw new RouteError(502, "QuickBooks did not confirm whether the invoice was created.");
     }
-
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Invoice create failed." },
-      { status: 500 }
-    );
+    let invoice = normalizeInvoice(qboBody?.Invoice || qboBody);
+    knownInvoiceId = validId(invoice.invoiceId) ? invoice.invoiceId : null;
+    if (!knownInvoiceId) throw new RouteError(502, "QuickBooks returned success without an invoice ID.");
+    const qboInvoiceId = knownInvoiceId;
+    // Create responses are normally complete; if not, try a read of this exact ID.
+    // Never repeat the create call to obtain missing financial lines.
+    const complete = (i: ReturnType<typeof normalizeInvoice>) => i.invoiceId === qboInvoiceId && i.customerId === qboCustomerId && !!i.docNumber && i.total !== null && i.lines.some(l => l.type === "SalesItemLineDetail");
+    if (!complete(invoice)) {
+      if (invoice.customerId && invoice.customerId !== qboCustomerId) throw new RouteError(502, "QuickBooks returned a different invoice customer.");
+      const lookup = await qboFetchWithAutoRefresh(`${url}/${encodeURIComponent(qboInvoiceId)}`).catch(() => null);
+      if (lookup?.res.ok) {
+        const fetched = normalizeInvoice(lookup.body?.Invoice || lookup.body);
+        if (fetched.invoiceId !== qboInvoiceId || (fetched.customerId && fetched.customerId !== qboCustomerId)) throw new RouteError(502, "QuickBooks invoice identity could not be verified.");
+        if (complete(fetched)) invoice = fetched;
+      }
+    }
+    if (invoice.customerId !== qboCustomerId) throw new RouteError(502, "QuickBooks invoice customer could not be verified.");
+    const snapshotCaptured = complete(invoice);
+    const qboDocNumber = invoice.docNumber || nextDocNumber;
+    const qboInvoiceUrl = `https://qbo.intuit.com/app/invoice?txnId=${encodeURIComponent(qboInvoiceId)}`;
+    const invoiceRecordId = hash([realmId, qboInvoiceId]);
+    const invoiceRef = store.collection("qboInvoiceRecords").doc(invoiceRecordId);
+    const result = await store.runTransaction(async tx => {
+      const live = (await tx.get(ref)).data();
+      const liveLock = (await tx.get(lock)).data();
+      const record = await tx.get(recordRef);
+      const canonical = (await tx.get(invoiceRef)).data();
+      const legacy = await tx.get(store.collection("serviceTickets").where("billing.qboInvoiceId", "==", qboInvoiceId));
+      const customer = (await tx.get(customerRef)).data();
+      if (!live || liveLock?.attemptId !== attemptId || live.status !== "completed" || live.billing?.status !== "creating_invoice" || live.customerId !== customerId || String(customer?.qboCustomerId ?? "").trim() !== qboCustomerId || record.exists) throw new RouteError(409, "Ticket changed after the invoice was created; link the existing invoice after review.");
+      if (canonical && (canonical.realmId !== realmId || canonical.invoiceId !== qboInvoiceId || canonical.currentSnapshot?.customerId !== qboCustomerId || !["pending", "single_ticket"].includes(canonical.allocationStatus))) throw new RouteError(409, "Existing invoice record needs review.");
+      if (legacy.docs.some(d => clean(d.data().customerId) !== customerId)) throw new RouteError(409, "Another ticket linked to this invoice has a different customer.");
+      const stored = Array.isArray(canonical?.linkedTicketIds) ? canonical.linkedTicketIds.filter((id: unknown) => typeof id === "string") as string[] : [];
+      const linkedTicketIds = Array.from(new Set([...stored, ...legacy.docs.map(d => d.id), serviceTicketId])).sort();
+      const syncedAt = nowIso();
+      if (snapshotCaptured || canonical) {
+        tx.set(invoiceRef, {
+          schemaVersion: 1, realmId, invoiceId: qboInvoiceId,
+          originalSnapshot: canonical?.originalSnapshot ?? invoice,
+          currentSnapshot: canonical?.currentSnapshot ?? invoice,
+          firstLinkedAt: canonical?.firstLinkedAt ?? syncedAt,
+          ...(!canonical?.originalSnapshot ? { firstSnapshotSource: "qbo_create" } : {}),
+          lastSyncedAt: canonical?.lastSyncedAt ?? syncedAt,
+          lastLinkedByUid: actor.uid,
+          linkedTicketIds, allocationStatus: linkedTicketIds.length > 1 ? "pending" : "single_ticket",
+        }, { merge: true });
+      }
+      tx.create(recordRef, {
+        schemaVersion: 1, ticketId: serviceTicketId, customerId, method: "qbo_created", invoiceRecordId,
+        noChargeReason: null, note: null, originalTicketId: null, attribution: null,
+        actualRevenue: null, actualBilledLaborHours: null, actualBilledLaborRevenue: null, actualBilledMaterialRevenue: null, actualTax: null,
+        expectedBillableHours: laborHours, expectedMaterialSell: finite(existingBilling.materialsAmount),
+        expectedInputsSource: "qbo_create", expectedLaborRate: laborUnitPrice,
+        createdAt: syncedAt, createdByUid: actor.uid, createdByName: actor.name, createdByRole: actor.role,
+      });
+      const captured = snapshotCaptured || !!canonical;
+      const nextBilling = { ...live.billing, status: "invoiced", invoiceSource: "qbo", qboInvoiceId,
+        qboDocNumber, qboInvoiceUrl, qboSyncedAt: captured ? syncedAt : null, qboInvoiceStatus: "created", invoiceError: null, updatedAt: syncedAt };
+      tx.update(ref, { status: "invoiced", billing: nextBilling, firstInvoicedAt: live.firstInvoicedAt || syncedAt, closedAt: syncedAt,
+        updatedAt: syncedAt, updatedByUid: actor.uid, updatedByName: actor.name, updatedByRole: actor.role });
+      tx.create(ref.collection("activity").doc(), { type: "billing_marked_invoiced", title: "Ticket Marked Invoiced", description: "Invoice created in QuickBooks.", details: [`Invoice number: ${qboDocNumber}`],
+        createdAt: syncedAt, createdByUid: actor.uid, createdByName: actor.name, createdByRole: actor.role });
+      tx.delete(lock);
+      return { updatedAt: syncedAt, updatedBilling: nextBilling, snapshotCaptured: captured };
+    });
+    return NextResponse.json({ ok: true, message: "Invoice created in QBO.", serviceTicketId, qboInvoiceId, qboDocNumber, qboInvoiceUrl, updatedTicketStatus: "invoiced", ...result });
+  } catch (err: unknown) {
+    let message = err instanceof RouteError ? err.message : "Invoice creation failed. Check the server log and billing details.";
+    let status = err instanceof RouteError ? err.status : 500;
+    if (reserved && db && ticketRef && lockRef) {
+      const store = db, ref = ticketRef, lock = lockRef;
+      if (postMayHaveSucceeded) {
+        status = 409;
+        message = `QuickBooks may already have created invoice${nextDocNumber ? ` #${nextDocNumber}` : ""}. Do not create another invoice. Check QBO and link the existing invoice using Mark Invoiced Manually. If no invoice exists, an administrator must review the creation lock.`;
+      }
+      try {
+        await store.runTransaction(async tx => {
+          const currentLock = (await tx.get(lock)).data();
+          const live = (await tx.get(ref)).data();
+          if (currentLock?.attemptId !== attemptId) return;
+          if (postMayHaveSucceeded) tx.update(lock, { state: "uncertain", invoiceId: knownInvoiceId, docNumber: nextDocNumber || null, reviewRequiredAt: nowIso() });
+          else tx.delete(lock);
+          // Never overwrite an already invoiced ticket or someone else's new state.
+          if (live?.status === "completed" && live.billing?.status === "creating_invoice") {
+            tx.update(ref, { "billing.status": "invoice_failed", "billing.invoiceSource": "qbo", "billing.invoiceError": message, "billing.updatedAt": nowIso(), updatedAt: nowIso() });
+          }
+        });
+      } catch {
+        console.error("[create-from-service-ticket] could not resolve invoice creation lock", attemptId);
+        message = "Invoice status could not be saved. Do not retry invoice creation until QuickBooks and the ticket have been checked by an administrator.";
+        status = 503;
+      }
+    }
+    if (!(err instanceof RouteError)) console.error("[create-from-service-ticket] failed", err instanceof Error ? err.name : "Unknown error");
+    return NextResponse.json({ ok: false, error: message }, { status });
   }
 }

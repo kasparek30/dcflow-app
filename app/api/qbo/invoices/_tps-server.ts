@@ -1,0 +1,146 @@
+import { RouteError, clean, finite, hash, validId, normalizeInvoice } from './_billing-shared';
+import { allocationFingerprint, allocationRows } from './_allocation-server';
+import { calculateAllocation, type AllocationTotal } from '../../../../src/lib/tps-invoice-allocation';
+import { calculateTPS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSCallback } from '../../../../src/lib/tps-score';
+import { validPolicy, readTripHours, readFinancialTotals } from '../../../../src/lib/tps-source-inputs';
+import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
+import { getQboCookieValues } from '../_lib';
+type Actor = {uid:string; role:string; name:string};
+const manage = (role:unknown) => role==='admin'||role==='manager';
+const ver = (s:FirebaseFirestore.DocumentSnapshot) => s.updateTime ? `${s.updateTime.seconds}:${s.updateTime.nanoseconds}` : 'missing';
+const revisions = (docs:FirebaseFirestore.DocumentSnapshot[]) => docs.map(d=>({path:d.ref.path,revision:ver(d)})).sort((a,b)=>a.path.localeCompare(b.path));
+const emptyPolicy:TPSPolicy = {revenuePerCrewHourTarget:null,callbackPenalty:null};
+const actions = ['settings_view','save_settings','ticket_view','confirm_targets','calculate_save'];
+export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any) {
+  if (!manage(actor.role)) throw new RouteError(403,'TPS is restricted to administrators and managers.');
+  const action=clean(body?.action);
+  if (!actions.includes(action)) throw new RouteError(400,'Invalid TPS action.');
+  const settingsAction=action==='settings_view'||action==='save_settings';
+  const ticketId=clean(body?.ticketId);
+  if (!settingsAction&&!validId(ticketId)) throw new RouteError(400,'Select a valid ticket.');
+  // Saved invoice records are keyed by QBO realm. Read connection only for ticket actions.
+  const realmId=settingsAction?null:(await getQboCookieValues()).realmId;
+  return db.runTransaction(async tx=>{
+    const u=await tx.get(db.collection('users').doc(actor.uid));
+    if (!u.exists||(u.data()?.active??true)!==true||!manage(u.data()?.role)) throw new RouteError(403,'Management access is no longer available.');
+    const policyRef=db.collection('tpsSettings').doc('current');
+    const policySnap=await tx.get(policyRef);
+    const savedPolicy=policySnap.data();
+    const approved=!!savedPolicy&&savedPolicy.engineVersion===TPS_ENGINE_VERSION&&validPolicy(savedPolicy.policy);
+    const policy:TPSPolicy=approved?savedPolicy!.policy:emptyPolicy;
+    const policyVersion=approved?clean(savedPolicy!.policyVersion):null;
+    if (settingsAction) {
+      if (action==='settings_view') return {ok:true,policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
+      if (body.revision!==ver(policySnap)) throw new RouteError(409,'Settings changed. Reload before saving.');
+      const next:TPSPolicy={revenuePerCrewHourTarget:finite(body.revenuePerCrewHourTarget),callbackPenalty:finite(body.callbackPenalty)};
+      const note=clean(body.note);
+      if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve a positive revenue target and a 0–20 point callback penalty; enter an approval note.');
+      const now=new Date().toISOString(), audit=policyRef.collection('history').doc();
+      const data={schemaVersion:1,engineVersion:TPS_ENGINE_VERSION,policy:next,policyVersion:audit.id,approvedAt:now,approvedByUid:actor.uid,approvedByName:actor.name,approvalNote:note};
+      tx.set(policyRef,data);tx.create(audit,data);return {ok:true,policyVersion:audit.id};
+    }
+    const ticketRef=db.collection('serviceTickets').doc(ticketId), recordRef=db.collection('ticketBillingRecords').doc(ticketId);
+    const targetRef=db.collection('tpsTicketTargets').doc(ticketId), scoreRef=db.collection('tpsScores').doc(ticketId);
+    const [ticketSnap,recordSnap,targetSnap,scoreSnap,tripSnap]=await Promise.all([tx.get(ticketRef),tx.get(recordRef),tx.get(targetRef),tx.get(scoreRef),tx.get(db.collection('trips').where('link.serviceTicketId','==',ticketId).limit(101))]);
+    const t=ticketSnap.data(), r=recordSnap.data(), target=targetSnap.data();
+    if (!t) throw new RouteError(404,'Service ticket not found.');
+    if (tripSnap.size>100) throw new RouteError(409,'More than 100 linked trips; administrative review required.');
+    const tripDocs=tripSnap.docs;
+    const sources:FirebaseFirestore.DocumentSnapshot[]=[ticketSnap,recordSnap,targetSnap,policySnap,...tripDocs];
+    const hours=readTripHours(tripDocs.map(d=>d.data()));
+    const warnings=[...hours.warnings];
+    const customerId=clean(t.customerId);
+    const closed=t.active!==false&&t.status==='invoiced'&&t.billing?.status==='invoiced'&&validId(customerId);
+    const recordMatches=!!r&&r.ticketId===ticketId&&r.customerId===customerId;
+    const noCharge=closed&&recordMatches&&r!.method==='no_charge'&&r!.invoiceRecordId===null&&r!.actualRevenue===0&&t.manualCloseout?.method==='no_charge'&&t.manualCloseout?.reason===r!.noChargeReason;
+    const billed=closed&&recordMatches&&['qbo_created','existing_qbo_invoice'].includes(r!.method)&&t.manualCloseout?.method!=='no_charge';
+    const expectedMinutes=finite(t.estimatedDurationMinutes);
+    const expectedSell=recordMatches?finite(r!.expectedMaterialSell):null;
+    const tripRevision=hash(revisions(tripDocs));
+    const targetFingerprint=hash([ticketId,expectedMinutes,expectedSell,ver(recordSnap),tripRevision]);
+    const targetValid=target?.fingerprint===targetFingerprint;
+    const estimateConfirmed=targetValid&&target?.estimateConfirmed===true&&expectedMinutes!==null&&expectedMinutes>0;
+    const noMaterialsConfirmed=targetValid&&target?.noMaterialsConfirmed===true&&hours.noMaterialsEvidence&&(expectedSell===0||expectedSell===null);
+    let billingStatus:TPSInput['billingStatus']='missing';
+    let totals:AllocationTotal|null=null;
+    let invoiceSyncedAt:string|null=null;
+    const invoiceId=clean(t.billing?.qboInvoiceId);
+    if (billed&&realmId&&validId(invoiceId)&&r!.invoiceRecordId===hash([realmId,invoiceId])) {
+      const invoiceSnap=await tx.get(db.collection('qboInvoiceRecords').doc(r!.invoiceRecordId));
+      const customerSnap=await tx.get(db.collection('customers').doc(customerId));
+      const linked=await tx.get(db.collection('serviceTickets').where('billing.qboInvoiceId','==',invoiceId).limit(21));
+      sources.push(invoiceSnap,customerSnap,...linked.docs);
+      const canonical=invoiceSnap.data(), invoice=canonical?.currentSnapshot as ReturnType<typeof normalizeInvoice>|undefined;
+      const ids=linked.docs.map(d=>d.id).sort();
+      const identity=!!canonical&&!!invoice&&canonical.realmId===realmId&&canonical.invoiceId===invoiceId&&invoice.invoiceId===invoiceId&&!!invoice.customerId&&String(customerSnap.data()?.qboCustomerId??'').trim()===invoice.customerId;
+      if (identity) {
+        invoiceSyncedAt=clean(canonical!.lastSyncedAt)||null;
+        const savedIds=Array.isArray(canonical!.linkedTicketIds)?[...canonical!.linkedTicketIds].sort():[];
+        const linksOK=ids.length<=20&&ids.includes(ticketId)&&JSON.stringify(ids)===JSON.stringify(savedIds)&&linked.docs.every(d=>{const v=d.data();return v.customerId===customerId&&v.active!==false&&v.status==='invoiced'&&v.billing?.status==='invoiced'&&v.manualCloseout?.method!=='no_charge';});
+        if (!linksOK) billingStatus='allocation_pending';
+        else if (invoice!.needsClassificationReview||invoice!.hasUnmappedSalesItems||invoice!.hasGroupedLines||(invoice!.currency&&invoice!.currency!=='USD')) billingStatus='classification_pending';
+        else {
+          try {
+            const rows=allocationRows(invoice!); // validates amounts, quantities and reconciliation.
+            if (ids.length===1&&canonical!.allocationStatus==='single_ticket') {
+              // Reuse exact signed line amounts; never read duplicated per-ticket revenue.
+              const temp='__tps_unused__';
+              totals=calculateAllocation(rows,[ticketId,temp],Object.fromEntries(rows.map(row=>[row.id,[10000,0]])))[0];
+              billingStatus='verified';
+            } else if(ids.length>1&&canonical!.allocationStatus==='allocated'&&canonical!.allocation?.fingerprint===allocationFingerprint(invoice,ids)&&JSON.stringify(canonical!.allocation?.ticketIds)===JSON.stringify(ids)) {
+              // Recalculate from saved shares, not an unchecked cached total.
+              totals=calculateAllocation(rows,ids,canonical!.allocation.shares).find(x=>x.ticketId===ticketId)??null;
+              billingStatus=totals?'verified':'allocation_pending';
+            } else billingStatus='allocation_pending';
+          } catch { billingStatus='classification_pending'; totals=null; warnings.push('Saved invoice or allocation cannot be reconciled. Review billing data.'); }
+        }
+      }
+    }
+    let callbacks:TPSCallback[]|null=[];
+    const cbRecords=await tx.get(db.collection('ticketBillingRecords').where('originalTicketId','==',ticketId).limit(51));
+    sources.push(...cbRecords.docs);
+    if (cbRecords.size>50) {callbacks=null;warnings.push('More than 50 linked callbacks; review required.');}
+    else for (const cbRecord of cbRecords.docs) {
+      const cr=cbRecord.data(), id=cbRecord.id;
+      const [cbSnap,reviewSnap]=await Promise.all([tx.get(db.collection('serviceTickets').doc(id)),tx.get(db.collection('callbackReviews').doc(id))]);
+      sources.push(cbSnap,reviewSnap);
+      const cb=cbSnap.data(), review=reviewSnap.data();
+      if (id===ticketId||cr.ticketId!==id||cr.method!=='no_charge'||cr.invoiceRecordId!==null||cr.actualRevenue!==0||cr.noChargeReason!=='callback'||cr.customerId!==customerId||!cb||cb.active===false||cb.customerId!==customerId||cb.status!=='invoiced'||cb.billing?.status!=='invoiced'||cb.manualCloseout?.method!=='no_charge'||cb.manualCloseout?.reason!=='callback'||cb.manualCloseout?.originalTicketId!==ticketId|| (review&&(review.originalTicketId!==ticketId||review.callbackTicketId!==id||review.customerId!==customerId||!Object.prototype.hasOwnProperty.call(CALLBACK_DECISIONS,review.decision)))) {callbacks=null;warnings.push('A callback link or review is inconsistent.');}
+      else if(callbacks) callbacks.push({id,decision:review?.decision??'unsure'});
+    }
+    if (callbacks) callbacks.sort((a,b)=>a.id.localeCompare(b.id));
+    const financial=readFinancialTotals(totals);
+    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,billingStatus,...financial,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
+    const result=calculateTPS(input,policy);
+    // Require explicit policy approval even when no attributable callbacks exist.
+    if (!approved&&result.status==='scored') {result.status='provisional';result.score=null;result.blockers.push('Management must approve scoring settings.');}
+    if (!approved&&result.status!=='excluded') warnings.push('Management scoring policy is not approved.');
+    const sourceRevisions=revisions(sources);
+    const revision=hash([TPS_ENGINE_VERSION,sourceRevisions,realmId,input,policyVersion]);
+    const prior=scoreSnap.data();
+    if (action==='confirm_targets') {
+      if (body.revision!==revision) throw new RouteError(409,'Ticket or source data changed. Reload before confirming.');
+      if(!billed) throw new RouteError(409,'Only verified billable ticket records can receive scoring targets.');
+      const note=clean(body.note);
+      if(typeof body.estimateConfirmed!=='boolean'||typeof body.noMaterialsConfirmed!=='boolean'||!note||note.length>2000) throw new RouteError(400,'Confirm targets and enter a review note.');
+      if(body.estimateConfirmed&&!(expectedMinutes!==null&&expectedMinutes>0)) throw new RouteError(409,'No positive recorded estimate is available.');
+      if(body.noMaterialsConfirmed&&(!hours.noMaterialsEvidence||(expectedSell!==null&&expectedSell!==0)||financial.billedMaterialRevenue!==0)) throw new RouteError(409,'No-materials confirmation conflicts with trip or invoice records.');
+      const data={schemaVersion:1,ticketId,fingerprint:targetFingerprint,estimateConfirmed:body.estimateConfirmed,noMaterialsConfirmed:body.noMaterialsConfirmed,expectedMinutes,expectedSell,note,confirmedAt:new Date().toISOString(),confirmedByUid:actor.uid,confirmedByName:actor.name};
+      tx.set(targetRef,data);tx.create(targetRef.collection('history').doc(),data);return {ok:true};
+    }
+    if(action==='calculate_save') {
+      if(body.revision!==revision) throw new RouteError(409,'Scoring inputs changed. Reload before saving.');
+      if(!approved) throw new RouteError(409,'Approve TPS settings before saving scores.');
+      if(!closed||(!billed&&!noCharge)) throw new RouteError(409,'Only verified closed billing records can be scored.');
+      if(prior?.sourceRevision===revision) return {ok:true,unchanged:true,snapshotId:prior.snapshotId};
+      const history=scoreRef.collection('history').doc();
+      const data={schemaVersion:1,ticketId,customerId,engineVersion:TPS_ENGINE_VERSION,sourceRevision:revision,sourceRevisions,policyVersion,policy,input,result,warnings,invoiceSyncedAt,calculatedAt:new Date().toISOString(),calculatedByUid:actor.uid,calculatedByName:actor.name,snapshotId:history.id};
+      tx.set(scoreRef,data);tx.create(history,data);return {ok:true,snapshotId:history.id};
+    }
+    // Report metadata is derived from the same transaction as the score, not current scheduling assignments.
+    const leadNames=new Map<string,string>();let missingLead=false;
+    for(const d of tripDocs){const tr=d.data();if(tr.active===false||!['complete','completed'].includes(tr.status))continue;const c=tr.crewConfirmed||tr.crew||{};const uid=clean(c.primaryTechUid);if(uid)leadNames.set(uid,clean(c.primaryTechName)||uid);else missingLead=true;}
+    const reportMeta={active:t.active!==false,status:clean(t.status),firstInvoicedAt:clean(t.firstInvoicedAt),issue:clean(t.issueSummary),primaryLeads:(missingLead?[]:[...leadNames]).map(([uid,name])=>({uid,name}))};
+    return {ok:true,view:{ticketId,ticketCode:clean(t.ticketCode)||ticketId,reportMeta,revision,input,result,warnings,policy,policyVersion,policyApproved:approved,expectedMinutes,expectedSell,noMaterialsEvidence:hours.noMaterialsEvidence,invoiceSyncedAt,targetConfirmation:targetValid?target:null,previousSnapshot:prior?{snapshotId:prior.snapshotId,calculatedAt:prior.calculatedAt,status:prior.result?.status??null,score:prior.result?.score??null,stale:prior.sourceRevision!==revision}:null}};
+  });
+}

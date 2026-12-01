@@ -28,6 +28,7 @@ import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import SupportAgentRoundedIcon from "@mui/icons-material/SupportAgentRounded";
 import LocalShippingRoundedIcon from "@mui/icons-material/LocalShippingRounded";
+import AssessmentRoundedIcon from "@mui/icons-material/AssessmentRounded";
 import AppShell from "../../components/AppShell";
 import ProtectedPage from "../../components/ProtectedPage";
 import { useAuthContext } from "../../src/context/auth-context";
@@ -261,6 +262,16 @@ export default function AdminHomePage() {
     },
   ];
 
+  const reportTools: AdminToolCardProps[] = [
+    {
+      href: "/admin/tps-reports",
+      title: "TPS Reports",
+      description:
+        "Review ticket performance scores, technician efficiency, labor realization, material recovery, revenue per crew hour, and callbacks. Access TPS scoring settings from the report dashboard.",
+      icon: <AssessmentRoundedIcon sx={{ fontSize: 22 }} />,
+    },
+  ];
+
   const systemTools: AdminToolCardProps[] = [
     {
       href: "/admin/trips-sync",
@@ -340,7 +351,7 @@ export default function AdminHomePage() {
                   }}
                 >
                   Employee setup, crew structure, fleet vehicles, PTO controls, syncing
-                  utilities, and internal operations tools for DCFlow.
+                  utilities, management reports, and internal operations tools for DCFlow.
                 </Typography>
               </Box>
 
@@ -391,6 +402,32 @@ export default function AdminHomePage() {
                 }}
               >
                 {operationsTools.map((tool) => (
+                  <AdminToolCard key={tool.href} {...tool} />
+                ))}
+              </Box>
+            </Box>
+
+            <Divider />
+
+            <Box>
+              <SectionHeader
+                title="Reports"
+                subtitle="Management dashboards for reviewing company performance and operational efficiency."
+              />
+
+              <Box
+                sx={{
+                  mt: 1.5,
+                  display: "grid",
+                  gridTemplateColumns: {
+                    xs: "1fr",
+                    md: "repeat(2, minmax(0, 1fr))",
+                    xl: "repeat(3, minmax(0, 1fr))",
+                  },
+                  gap: 1.5,
+                }}
+              >
+                {reportTools.map((tool) => (
                   <AdminToolCard key={tool.href} {...tool} />
                 ))}
               </Box>

@@ -77,8 +77,10 @@ import AppShell from "../../../components/AppShell";
 import ProtectedPage from "../../../components/ProtectedPage";
 import AddressAutocompleteField from "../../../components/AddressAutocompleteField";
 import { useAuthContext } from "../../../src/context/auth-context";
-import { db } from "../../../src/lib/firebase";
+import { auth, db } from "../../../src/lib/firebase";
 import { getPayrollWeekBounds } from "../../../src/lib/payroll";
+import { CALLBACK_DECISIONS, type CallbackDecision, type CallbackView, type CallbackCase } from "../../../src/lib/tps-callbacks";
+import { calculateAllocation, parseShare, type AllocationView, type AllocationShares, type AllocationTotal } from "../../../src/lib/tps-invoice-allocation";
 import {
   addWorkerToActiveTrip,
   applyWorkerParticipationAdjustment,
@@ -130,6 +132,7 @@ import type {
   ServiceTicketStatus,
 } from "../../../src/types/service-ticket";
 import ServiceTicketLocationCard from "../../../components/service-tickets/ServiceTicketLocationCard";
+import TicketPerformanceCard from "../../../components/service-tickets/TicketPerformanceCard";
 
 type Props = {
   params: Promise<{ ticketId: string }>;
@@ -294,7 +297,35 @@ type FollowUpClosure = {
   closedByRole: string | null;
 };
 
+type ManualCloseout = {
+  method: "existing_qbo_invoice" | "no_charge";
+  reason: string | null;
+  originalTicketId: string | null;
+  attribution: string | null;
+};
+
+type ManualInvoicePreview = {
+  invoice: {
+    docNumber: string; customerName: string | null; date: string | null; currency: string | null;
+    laborHours: number | null; laborRevenue: number | null; materialRevenue: number | null;
+    otherRevenue: number | null; discountAmount: number | null; tax: number | null;
+    total: number | null; revenueExcludingTax: number | null; needsClassificationReview: boolean;
+  };
+  linkedTicketCount: number;
+  previewKey: string;
+  ticketVersion: string;
+};
+const MANUAL_NO_CHARGE_REASONS: Record<string, string> = {
+  callback: "Callback", warranty: "Warranty", courtesy: "Courtesy", internal_error: "Internal error", other: "Other",
+};
+function manualInvoiceMoney(value: number | null, currency?: string | null) {
+  if (value === null) return "Not supplied";
+  const code = /^[A-Z]{3}$/.test(currency || "") ? currency! : "USD";
+  return value.toLocaleString("en-US", { style: "currency", currency: code });
+}
+
 type TicketWithBilling = ServiceTicket & {
+  manualCloseout?: ManualCloseout | null;
   serviceAddressId?: string | null;
   requestedByUid?: string | null;
   requestedByName?: string | null;
@@ -2239,6 +2270,44 @@ function getTripTone(
   return "default";
 }
 
+// A missing creator is not proof that an automated process created the ticket.
+function knownCreatorName(value?: string | null): string {
+  const name = safeStr(value);
+  return ["", "system", "system / legacy", "dc flow", "dcflow", "unknown", "unknown creator"].includes(name.toLowerCase())
+    ? "" : name;
+}
+
+function isTicketCreationActivity(entry: ServiceTicketActivityEntry) {
+  return ["service_ticket_created", "created_from_completed_service_ticket"].includes(safeStr(entry.type).toLowerCase()) ||
+    safeStr(entry.title).toLowerCase() === "ticket created";
+}
+
+function resolveTicketCreator(
+  ticket: TicketWithBilling | null,
+  entry: ServiceTicketActivityEntry | null,
+  names: Record<string, string>,
+) {
+  const eventUid = safeStr(entry?.createdByUid);
+  const ticketUid = safeStr(ticket?.createdByUid);
+  const requesterUid = safeStr(ticket?.requestedByUid);
+  // Prefer the creation event and never borrow a name from a conflicting UID.
+  const uid = eventUid || ticketUid || requesterUid;
+  const ticketMatches = !uid || !ticketUid || ticketUid === uid;
+  const requesterMatches = !uid || !requesterUid || requesterUid === uid;
+  const name = knownCreatorName(entry?.createdByName) ||
+    (ticketMatches ? knownCreatorName(ticket?.createdByName) : "") ||
+    (uid ? knownCreatorName(names[uid]) : "") ||
+    (requesterMatches ? knownCreatorName(ticket?.requestedByName) : "");
+  const role = safeStr(entry?.createdByRole) ||
+    (ticketMatches ? safeStr(ticket?.createdByRole) : "") ||
+    (requesterMatches ? safeStr(ticket?.requestedByRole) : "");
+  return {
+    createdByUid: uid || null,
+    createdByName: name || (uid ? `Unknown user (${uid})` : "Unknown creator"),
+    createdByRole: role || null,
+  };
+}
+
 function getActivityCategory(type?: string) {
   const value = String(type || "").toLowerCase();
 
@@ -2486,7 +2555,7 @@ function Section(props: {
 }
 
 export default function ServiceTicketDetailPage({ params }: Props) {
-  const { appUser, loading: authLoading } = useAuthContext();
+  const { appUser, authUser, loading: authLoading } = useAuthContext();
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("md"));
   const pathname = usePathname();
@@ -2810,6 +2879,45 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     useState("");
 
   const [billingSaving, setBillingSaving] = useState(false);
+  const [callbackTicketId, setCallbackTicketId] = useState("");
+  const [callbackView, setCallbackView] = useState<CallbackView | null>(null);
+  const [callbackBusy, setCallbackBusy] = useState(false);
+  const [callbackError, setCallbackError] = useState("");
+  const [callbackSuccess, setCallbackSuccess] = useState("");
+  const [callbackDraft, setCallbackDraft] = useState<Record<string, { decision: CallbackDecision; note: string }>>({});
+  const [allocationTicketId, setAllocationTicketId] = useState("");
+  const [allocationView, setAllocationView] = useState<AllocationView | null>(null);
+  const [allocationDraft, setAllocationDraft] = useState<Record<string, string[]>>({});
+  const [allocationBusy, setAllocationBusy] = useState(false);
+  const [allocationError, setAllocationError] = useState("");
+  const [allocationOk, setAllocationOk] = useState("");
+  let allocationShares: AllocationShares | null = null;
+  let allocationTotals: AllocationTotal[] | null = null;
+  if (allocationView) {
+    try {
+      const candidate: AllocationShares = {};
+      for (const row of allocationView.rows) {
+        const values = (allocationDraft[row.id] || []).map(parseShare);
+        if (values.some(v => v === null)) throw new Error("Incomplete shares");
+        candidate[row.id] = values as number[];
+      }
+      allocationTotals = calculateAllocation(allocationView.rows, allocationView.tickets.map(t => t.id), candidate);
+      allocationShares = candidate;
+    } catch { /* Incomplete entries are expected while editing. */ }
+  }
+  const [manualTicketId, setManualTicketId] = useState("");
+  const [manualMode, setManualMode] = useState<"invoice" | "no_charge">("invoice");
+  const [manualNumber, setManualNumber] = useState("");
+  const [manualPreview, setManualPreview] = useState<ManualInvoicePreview | null>(null);
+  const [manualReason, setManualReason] = useState("");
+  const [manualNote, setManualNote] = useState("");
+  const [manualOriginal, setManualOriginal] = useState("");
+  const [manualAttribution, setManualAttribution] = useState("unsure");
+  const [manualHistory, setManualHistory] = useState<Array<{ id: string; code: string; issue: string; date: string }>>([]);
+  const [manualVersion, setManualVersion] = useState("");
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState("");
+  const [manualHistoryError, setManualHistoryError] = useState("");
   const [billingErr, setBillingErr] = useState("");
   const [billingOk, setBillingOk] = useState("");
   const [billingMaterialsSummaryEdit, setBillingMaterialsSummaryEdit] =
@@ -2992,6 +3100,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
           updatedByName: d.updatedByName ?? null,
           updatedByRole: d.updatedByRole ?? null,
           billing: normalizeBillingPacket(d.billing),
+          manualCloseout: d.manualCloseout ?? null,
           followUpClosure: normalizeFollowUpClosure(d.followUpClosure),
         };
 
@@ -3060,6 +3169,14 @@ export default function ServiceTicketDetailPage({ params }: Props) {
             ] as const;
           }),
         );
+        for (const ds of profilesSnap.docs) {
+          const profile = ds.data();
+          const uid = safeStr(profile.userUid);
+          const name = knownCreatorName(profile.displayName);
+          if (uid && name && !knownCreatorName(loadedUserNameByUid.get(uid))) {
+            loadedUserNameByUid.set(uid, name);
+          }
+        }
         setUserNameByUid(Object.fromEntries(loadedUserNameByUid));
 
         setTechnicians(
@@ -3083,24 +3200,12 @@ export default function ServiceTicketDetailPage({ params }: Props) {
             .sort((a, b) => a.displayName.localeCompare(b.displayName)),
         );
 
-        const createdByUid = String(
-          nextTicket.createdByUid || nextTicket.requestedByUid || "",
-        ).trim();
         const updatedByUid = String(nextTicket.updatedByUid || "").trim();
 
         setTicket((prev) =>
           prev?.id === nextTicket.id
             ? {
                 ...prev,
-                createdByName:
-                  prev.createdByName ||
-                  prev.requestedByName ||
-                  (createdByUid
-                    ? loadedUserNameByUid.get(createdByUid) || null
-                    : null),
-                createdByUid: prev.createdByUid || prev.requestedByUid || null,
-                createdByRole:
-                  prev.createdByRole || prev.requestedByRole || null,
                 updatedByName:
                   prev.updatedByName ||
                   (updatedByUid
@@ -4766,10 +4871,23 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     return entries;
   }
 
+  const ticketCreator = useMemo(() => {
+    const creationEntries = activityEntries.filter(isTicketCreationActivity);
+    const originalUid = safeStr(ticket?.createdByUid || ticket?.requestedByUid);
+    const creationEntry = creationEntries.find((entry) =>
+      Boolean(originalUid && safeStr(entry.createdByUid) === originalUid),
+    ) || creationEntries.find((entry) =>
+      Boolean(knownCreatorName(entry.createdByName) || safeStr(entry.createdByUid)),
+    ) || creationEntries[0] || null;
+    return resolveTicketCreator(ticket, creationEntry, userNameByUid);
+  }, [ticket, activityEntries, userNameByUid]);
+
   const activityEntriesForDisplay = useMemo(() => {
-    const hasCreatedEntry = activityEntries.some(
-      (entry) =>
-        String(entry.type || "").toLowerCase() === "service_ticket_created",
+    const hasCreatedEntry = activityEntries.some(isTicketCreationActivity);
+    const resolvedActivityEntries = activityEntries.map((entry) =>
+      isTicketCreationActivity(entry)
+        ? { ...entry, ...resolveTicketCreator(ticket, entry, userNameByUid) }
+        : entry,
     );
 
     const syntheticCreatedEntry: ServiceTicketActivityEntry | null =
@@ -4781,22 +4899,15 @@ export default function ServiceTicketDetailPage({ params }: Props) {
             description: "Service ticket was created.",
             details: [],
             createdAt: ticket.createdAt,
-            createdByUid: ticket.createdByUid || ticket.requestedByUid || null,
-            createdByName: resolveActivityActorName({
-              name: ticket.createdByName || ticket.requestedByName,
-              uid: ticket.createdByUid || ticket.requestedByUid,
-              fallback: "System",
-            }),
-            createdByRole:
-              ticket.createdByRole || ticket.requestedByRole || null,
+            ...ticketCreator,
           }
         : null;
 
     const syntheticTripEntries = buildSyntheticTripActivityEntries();
 
     const entries = syntheticCreatedEntry
-      ? [...activityEntries, ...syntheticTripEntries, syntheticCreatedEntry]
-      : [...activityEntries, ...syntheticTripEntries];
+      ? [...resolvedActivityEntries, ...syntheticTripEntries, syntheticCreatedEntry]
+      : [...resolvedActivityEntries, ...syntheticTripEntries];
 
     return entries
       .filter((entry) => {
@@ -4811,7 +4922,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
           (Number.isFinite(aTime) ? aTime : 0)
         );
       });
-  }, [activityEntries, activityFilter, ticket, trips, userNameByUid]);
+  }, [activityEntries, activityFilter, ticket, trips, userNameByUid, ticketCreator]);
 
   useEffect(() => {
     if (!ticket?.id || trips.length === 0) return;
@@ -6853,6 +6964,24 @@ async function handleStartTrip(trip: TripDoc) {
         );
       }
 
+      // A separate service request is another manual ticket creation path.
+      // Validate before changing the original trip or writing payroll entries.
+      const separateCreatorName = [
+        appUser?.displayName,
+        employeeProfiles.find((profile) => safeStr(profile.userUid) === myUid)?.displayName,
+        authUser?.displayName,
+        authUser?.email,
+        appUser?.email,
+      ].map(knownCreatorName).find(Boolean) || "";
+      const separateCreatorRole = safeStr(appUser?.role);
+      if (shouldCreateSeparateServiceRequest && (
+        authLoading || !appUser || appUser.active === false ||
+        authUser?.uid !== myUid || auth.currentUser?.uid !== myUid ||
+        !separateCreatorName || !separateCreatorRole
+      )) {
+        throw new Error("Your signed-in identity could not be verified for the new service ticket. Refresh or sign in again before completing this visit.");
+      }
+
       const materialsError = getMaterialsCloseoutError(trip);
       if (materialsError) throw new Error(materialsError);
       const materialsText = String(tripMaterialsText[trip.id] || "").trim();
@@ -7312,14 +7441,17 @@ async function handleStartTrip(trip: TripDoc) {
             sourceLabel: "Requested on-site during completed service visit",
             requestedDuringServiceTicketId: ticket.id,
             requestedDuringTripId: trip.id,
-            requestedByUid: myUid || null,
-            requestedByName: appUser?.displayName || null,
-            requestedByRole: appUser?.role || null,
+            requestedByUid: myUid,
+            requestedByName: separateCreatorName,
+            requestedByRole: separateCreatorRole,
             createdAt: now,
-            createdByUid: myUid || null,
-            createdByName: getCurrentAuditName(),
-            createdByRole: appUser?.role || null,
-            ...getTicketAuditFields(now),
+            createdByUid: myUid,
+            createdByName: separateCreatorName,
+            createdByRole: separateCreatorRole,
+            updatedAt: now,
+            updatedByUid: myUid,
+            updatedByName: separateCreatorName,
+            updatedByRole: separateCreatorRole,
           }),
         );
 
@@ -7346,8 +7478,9 @@ async function handleStartTrip(trip: TripDoc) {
             `New issue: ${separateRequestDescription}`,
           ],
           createdAt: now,
-          createdByName: appUser?.displayName || "System",
-          createdByRole: appUser?.role || null,
+          createdByUid: myUid,
+          createdByName: separateCreatorName,
+          createdByRole: separateCreatorRole,
         };
 
         await Promise.all([
@@ -7357,7 +7490,7 @@ async function handleStartTrip(trip: TripDoc) {
             description: originalActivityEntry.description,
             details: originalActivityEntry.details,
             createdAt: now,
-            createdByUid: myUid || null,
+            createdByUid: myUid,
             createdByName: originalActivityEntry.createdByName,
             createdByRole: originalActivityEntry.createdByRole,
           }),
@@ -7372,9 +7505,9 @@ async function handleStartTrip(trip: TripDoc) {
               `Issue: ${separateRequestDescription}`,
             ],
             createdAt: now,
-            createdByUid: myUid || null,
-            createdByName: appUser?.displayName || "System",
-            createdByRole: appUser?.role || null,
+            createdByUid: myUid,
+            createdByName: separateCreatorName,
+            createdByRole: separateCreatorRole,
           }),
         ]);
 
@@ -8677,7 +8810,201 @@ async function handleStartTrip(trip: TripDoc) {
     }
   }
 
+  async function manualBillingRequest(id: string, payload: Record<string, unknown>) {
+    const user = auth.currentUser;
+    if (!user) throw new Error("Sign in again before using billing.");
+    async function send(forceRefresh: boolean) {
+      if (!user || auth.currentUser?.uid !== user.uid) throw new Error("Sign in again before using billing.");
+      const token = await user.getIdToken(forceRefresh);
+      if (auth.currentUser?.uid !== user.uid) throw new Error("Your signed-in account changed. Reopen the billing dialog.");
+      return fetch("/api/qbo/invoices/manual-service-ticket", {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ ...payload, ticketId: id }), cache: "no-store",
+      });
+    }
+    let res = await send(false);
+    // The server returns 401 before any billing changes. Retry only this explicit
+    // authentication rejection, never a network error or an ambiguous save failure.
+    if (res.status === 401) {
+      res = await send(true);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      const detail = typeof data.error === "string" && data.error.trim()
+        ? data.error
+        : res.status === 404
+          ? "Manual billing API route not found. Check the route.ts installation and restart the development server."
+          : "Manual billing request failed.";
+      throw new Error(`${detail} (HTTP ${res.status})`);
+    }
+    return data;
+  }
+
+  async function loadCallbackReview(id: string) {
+    if (!id || callbackBusy || !["admin", "manager"].includes(String(appUser?.role || ""))) return;
+    setCallbackTicketId(id); setCallbackBusy(true); setCallbackError(""); setCallbackSuccess(""); setCallbackView(null); setCallbackDraft({});
+    try {
+      const data = await manualBillingRequest(id, { action: "callback_view" });
+      const view = data.view as CallbackView;
+      if (!view || !Array.isArray(view.cases)) throw new Error("Invalid callback review response.");
+      setCallbackView(view);
+      setCallbackDraft(Object.fromEntries(view.cases.map(c => [c.ticketId, { decision: c.decision, note: c.reviewNote }])));
+    } catch (err: unknown) { setCallbackError(err instanceof Error ? err.message : "Unable to load callback review."); }
+    finally { setCallbackBusy(false); }
+  }
+  async function saveCallbackReview(c: CallbackCase) {
+    const draft = callbackDraft[c.ticketId];
+    if (!callbackTicketId || callbackBusy || !draft?.note.trim()) return;
+    setCallbackBusy(true); setCallbackError(""); setCallbackSuccess("");
+    try {
+      await manualBillingRequest(callbackTicketId, { action: "save_callback_review", callbackId: c.ticketId, revision: c.revision, decision: draft.decision, reviewNote: draft.note });
+      // Refresh after a successful write, without overwriting unsaved edits for other cases.
+      const data = await manualBillingRequest(callbackTicketId, { action: "callback_view" });
+      const view = data.view as CallbackView;
+      setCallbackView(prev => ({ ...view, cases: view.cases.map(item => item.ticketId === c.ticketId ? item : prev?.cases.find(old => old.ticketId === item.ticketId) ?? item) }));
+      setCallbackDraft(prev => Object.fromEntries(view.cases.map(item => [item.ticketId, item.ticketId === c.ticketId ? { decision: item.decision, note: item.reviewNote } : prev[item.ticketId] ?? { decision: item.decision, note: item.reviewNote }])));
+      setCallbackSuccess("Callback review saved. No payroll, invoice or TPS score was changed.");
+    } catch (err: unknown) {
+      // A save might have succeeded even if the subsequent read failed. Force a reload.
+      setCallbackView(null); setCallbackError(`${err instanceof Error ? err.message : "Unable to save review."} Reload to verify the latest review before retrying.`);
+    } finally { setCallbackBusy(false); }
+  }
+
+  async function openSharedAllocation(id: string) {
+    if (!id || allocationBusy || !["admin", "manager"].includes(String(appUser?.role || ""))) return;
+    setAllocationTicketId(id); setAllocationBusy(true); setAllocationError(""); setAllocationOk(""); setAllocationView(null); setAllocationDraft({});
+    try {
+      const data = await manualBillingRequest(id, { action: "allocation_view" });
+      const view = data.view as AllocationView;
+      if (!view || !Array.isArray(view.rows) || !Array.isArray(view.tickets) || !view.revision) throw new Error("Incomplete allocation response.");
+      setAllocationView(view);
+      setAllocationDraft(Object.fromEntries(view.rows.map(row => [row.id, view.tickets.map((_,i) => view.shares ? String(view.shares[row.id][i] / 100) : "")] )));
+    } catch (err: unknown) { setAllocationError(err instanceof Error ? err.message : "Could not open allocation."); }
+    finally { setAllocationBusy(false); }
+  }
+  async function saveSharedAllocation() {
+    if (!allocationView || !allocationShares || allocationBusy || !allocationTicketId || ticket?.id !== allocationTicketId || !["admin", "manager"].includes(String(appUser?.role || ""))) return;
+    const id = allocationTicketId;
+    setAllocationBusy(true); setAllocationError(""); setAllocationOk("");
+    try {
+      await manualBillingRequest(id, { action: "save_allocation", revision: allocationView.revision, shares: allocationShares });
+      setAllocationView(null); setAllocationDraft({}); setAllocationOk("Allocation saved. All linked tickets now share one reconciled invoice allocation. No changes were made in QuickBooks.");
+      setBillingOk("Shared invoice allocation saved.");
+    } catch (err: unknown) { setAllocationError(err instanceof Error ? err.message : "Could not save allocation. Reload before retrying."); }
+    finally { setAllocationBusy(false); }
+  }
+  function setAllocationShare(rowId: string, index: number, value: string) {
+    setAllocationDraft(prev => ({ ...prev, [rowId]: (prev[rowId] || []).map((old,i) => i === index ? value : old) }));
+    setAllocationOk("");
+  }
+  function splitAllocationEvenly(rowId: string) {
+    if (!allocationView) return;
+    const count = allocationView.tickets.length, base = Math.floor(10000/count), remainder = 10000-base*count;
+    setAllocationDraft(prev => ({ ...prev, [rowId]: Array.from({length: count}, (_,i) => String((base + (i < remainder ? 1 : 0))/100)) }));
+  }
+
+  // Phase 1B.1: read current invoice data from QuickBooks and save the protected
+  // billing snapshot. This is independent of the invoice creation workflow.
+  async function handleRefreshQboBillingData() {
+    if (!ticket?.id || !ticket.billing?.qboInvoiceId || ticket.status !== "invoiced" ||
+        !["admin", "manager"].includes(String(appUser?.role || "")) || billingSaving) return;
+    const id = ticket.id;
+    setBillingSaving(true); setBillingErr(""); setBillingOk("");
+    try {
+      const data = await manualBillingRequest(id, { action: "refresh_invoice" });
+      const invoice = data.invoice;
+      if (!invoice || typeof data.syncedAt !== "string") throw new Error("The refresh response was incomplete. Try again.");
+      setTicket(prev => prev?.id === id && prev.billing ? {
+        ...prev, billing: { ...prev.billing, qboDocNumber: invoice.docNumber, qboSyncedAt: data.syncedAt },
+      } : prev);
+      const parts = ["QBO billing data refreshed."];
+      if (data.allocationStatus === "pending") {
+        parts.push(`Shared invoice (${data.linkedTicketCount} tickets). Per-ticket revenue allocation is pending.`);
+      } else if (data.allocationStatus === "allocated") {
+        parts.push("Shared invoice allocation remains valid.");
+      } else if (typeof invoice.laborHours === "number") {
+        parts.push(`Net billed labor: ${invoice.laborHours.toFixed(2)} hrs.`);
+        if (typeof invoice.laborCreditHours === "number" && invoice.laborCreditHours < 0) {
+          parts.push(`Labor credits: ${invoice.laborCreditHours.toFixed(2)} hrs.`);
+        }
+      }
+      if (invoice.needsClassificationReview || invoice.tax === null || invoice.laborHours === null) {
+        parts.push("Some invoice data requires review before scoring.");
+      }
+      setBillingOk(parts.join(" "));
+    } catch (err: unknown) {
+      setBillingErr(err instanceof Error ? err.message : "Could not refresh QBO billing data.");
+    } finally { setBillingSaving(false); }
+  }
+
+  async function openManualBilling() {
+    if (!ticket?.id || !canBill || !ticket.billing || billingSaving || isInvoicedTicket) return;
+    setBillingErr(""); setBillingOk("");
+    if (ticket.status !== "completed" || !["ready_to_bill", "invoice_failed"].includes(ticket.billing.status)) {
+      setBillingErr("Complete the ticket and set it Ready to Bill first."); return;
+    }
+    const storedSummary = String(ticket.billing.materialsSummary || "").trim() || buildMaterialsSummaryFromLines(ticket.billing.materials);
+    const storedAmount = ticket.billing.materialsAmount ?? null;
+    const draftAmount = billingMaterialsAmountEdit.trim() === "" ? null : Number(billingMaterialsAmountEdit);
+    if (billingMaterialsSummaryEdit.trim() !== storedSummary || draftAmount !== storedAmount) {
+      setBillingErr("Save Billing Details before marking the ticket invoiced."); return;
+    }
+    const id = ticket.id;
+    setManualTicketId(id); setManualMode("invoice"); setManualNumber(""); setManualPreview(null);
+    setManualReason(""); setManualNote(""); setManualOriginal(""); setManualAttribution("unsure");
+    setManualHistory([]); setManualVersion(""); setManualError("");
+    await loadManualBillingHistory(id);
+  }
+
+  async function loadManualBillingHistory(id: string) {
+    setManualHistoryError(""); setManualError(""); setManualVersion(""); setManualHistory([]);
+    setManualOriginal(""); setManualPreview(null);
+    setManualBusy(true); setBillingSaving(true);
+    try {
+      const data = await manualBillingRequest(id, { action: "history" });
+      const ticketVersion = typeof data.ticketVersion === "string" ? data.ticketVersion.trim() : "";
+      if (!ticketVersion || !Array.isArray(data.options)) {
+        throw new Error("The manual billing API did not return ticket history and a valid ticket version. Check that the correct API route is installed.");
+      }
+      setManualHistory(data.options); setManualVersion(ticketVersion);
+    } catch (err: unknown) {
+      setManualHistoryError(err instanceof Error ? err.message : "Could not load ticket history.");
+    } finally { setManualBusy(false); setBillingSaving(false); }
+  }
+
+  async function previewManualInvoice() {
+    if (!manualTicketId || manualBusy || !manualNumber.trim()) return;
+    setManualPreview(null); setManualError(""); setManualBusy(true); setBillingSaving(true);
+    try {
+      const data = await manualBillingRequest(manualTicketId, { action: "preview", docNumber: manualNumber.trim() });
+      setManualPreview(data as ManualInvoicePreview);
+    } catch (err: unknown) { setManualError(err instanceof Error ? err.message : "Invoice lookup failed."); }
+    finally { setManualBusy(false); setBillingSaving(false); }
+  }
+
+  async function confirmManualBilling() {
+    if (!manualTicketId || manualBusy || !canBill || ticket?.id !== manualTicketId) return;
+    if (manualMode === "invoice" && !manualPreview) return;
+    if (manualMode === "no_charge" && (!manualVersion || !manualReason || (manualReason === "callback" && !manualOriginal))) return;
+    setManualError(""); setManualBusy(true); setBillingSaving(true);
+    try {
+      const data = await manualBillingRequest(manualTicketId, manualMode === "invoice" ? {
+        action: "confirm_invoice", docNumber: manualNumber.trim(), previewKey: manualPreview?.previewKey, ticketVersion: manualPreview?.ticketVersion,
+      } : {
+        action: "confirm_no_charge", reason: manualReason, note: manualNote, originalTicketId: manualOriginal, attribution: manualAttribution, ticketVersion: manualVersion,
+      });
+      setTicket(prev => prev?.id === manualTicketId ? { ...prev, status: "invoiced", billing: data.updatedBilling as BillingPacket,
+        manualCloseout: data.manualCloseout as ManualCloseout, updatedAt: data.updatedAt, updatedByUid: data.updatedByUid,
+        updatedByName: data.updatedByName, updatedByRole: data.updatedByRole } : prev);
+      setTicketStatusEdit("invoiced"); setManualTicketId(""); setBillingOk(manualMode === "invoice" ? "Existing QBO invoice linked." : "Ticket closed as no charge.");
+      setReloadAttempt(previous => previous + 1);
+    } catch (err: unknown) { setManualError(err instanceof Error ? err.message : "Could not mark ticket invoiced."); }
+    finally { setManualBusy(false); setBillingSaving(false); }
+  }
+
   async function markBillingStatus(nextStatus: BillingPacket["status"]) {
+    // Finalizing billing now requires the authenticated manual-invoice workflow.
+    if (nextStatus === "invoiced") { await openManualBilling(); return; }
     if (!ticket?.id || !canBill) return;
     if (ticket.status === "invoiced") {
       setBillingErr("Invoiced tickets are locked and billing status cannot be changed.");
@@ -8706,8 +9033,8 @@ async function handleStartTrip(trip: TripDoc) {
         const liveSnap = await tx.get(ticketRef);
         if (!liveSnap.exists()) throw new Error("Service ticket no longer exists.");
         const liveData = liveSnap.data() as any;
-        if (String(liveData.status || "") === "invoiced") {
-          throw new Error("Ticket was invoiced while the page was open. Refresh.");
+        if (String(liveData.status || "") === "invoiced" || liveData.billing?.status === "creating_invoice") {
+          throw new Error("Ticket is invoiced or invoice creation is in progress. Refresh before editing billing.");
         }
         const liveBilling = normalizeBillingPacket(liveData.billing);
         if (String(liveBilling?.materialsSummary || "") !==
@@ -8751,15 +9078,9 @@ async function handleStartTrip(trip: TripDoc) {
         } else if (nextStatus === "ready_to_bill") {
           candidate.invoiceSource = null;
           candidate.invoiceError = null;
-        } else if (nextStatus === "invoiced") {
-          candidate.invoiceSource = candidate.invoiceSource || "manual";
-          candidate.qboInvoiceStatus = candidate.qboInvoiceStatus || "manual";
-          candidate.invoiceError = null;
         }
         next = candidate;
-        nextTicketStatus = nextStatus === "invoiced"
-          ? "invoiced"
-          : String(liveData.status || "new") as TicketStatus;
+        nextTicketStatus = String(liveData.status || "new") as TicketStatus;
         tx.update(ticketRef, {
           billing: candidate,
           status: nextTicketStatus,
@@ -8777,8 +9098,8 @@ async function handleStartTrip(trip: TripDoc) {
       setTicketStatusEdit(nextTicketStatus);
 
       await logServiceTicketActivity({
-        type: nextStatus === "invoiced" ? "billing_marked_invoiced" : "billing_status_updated",
-        title: nextStatus === "invoiced" ? "Ticket Marked Invoiced" : "Billing Status Updated",
+        type: "billing_status_updated",
+        title: "Billing Status Updated",
         description: `Billing status updated to ${formatBillingPacketStatus(nextStatus)}.`,
         details: [
           `Billing status: ${formatBillingPacketStatus(nextStatus)}`,
@@ -8796,7 +9117,7 @@ async function handleStartTrip(trip: TripDoc) {
   }
 
   async function handleCreateQboInvoice() {
-    if (!ticket?.id || !canBill || !ticket.billing) return;
+    if (!ticket?.id || !canBill || !ticket.billing || billingSaving) return;
     if (isInvoicedTicket) {
       setBillingErr("This ticket is already invoiced.");
       return;
@@ -8816,42 +9137,24 @@ async function handleStartTrip(trip: TripDoc) {
     setBillingOk("");
     setBillingSaving(true);
 
-    const optimisticAt = nowIso();
-
-    const invoiceWindow =
-      typeof window !== "undefined"
-        ? window.open("", "_blank", "noopener,noreferrer")
-        : null;
-
-    setTicket((prev) =>
-      prev && prev.billing
-        ? {
-            ...prev,
-            billing: {
-              ...prev.billing,
-              status: "creating_invoice",
-              invoiceError: null,
-              updatedAt: optimisticAt,
-            },
-            updatedAt: optimisticAt,
-          }
-        : prev,
-    );
+    const currentTicketId = ticket.id;
+    const invoiceWindow = typeof window !== "undefined"
+      ? window.open("", "_blank", "noopener,noreferrer") : null;
 
     try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Sign in again before using billing.");
+      const token = await user.getIdToken();
+      if (auth.currentUser?.uid !== user.uid) throw new Error("Your signed-in account changed. Reopen the ticket.");
+      // Do not retry an external invoice write after a network error.
       const res = await fetch("/api/qbo/invoices/create-from-service-ticket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          serviceTicketId: ticket.id,
-        }),
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ serviceTicketId: currentTicketId }), cache: "no-store",
       });
 
       const data = await res.json().catch(() => ({}));
 
-      if (!res.ok) {
+      if (!res.ok || !data.ok) {
         throw new Error(
           String(
             data?.error ||
@@ -8880,7 +9183,7 @@ async function handleStartTrip(trip: TripDoc) {
       );
 
       setTicketStatusEdit(updatedTicketStatus);
-      setBillingOk("QBO invoice created successfully.");
+      setBillingOk(data.snapshotCaptured === true ? "QBO invoice created and billing data captured." : "QBO invoice created. Billing data is pending; an Admin or Manager can use Refresh QBO Billing Data.");
 
       if (qboInvoiceUrl) {
         if (invoiceWindow) {
@@ -8894,29 +9197,21 @@ async function handleStartTrip(trip: TripDoc) {
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Failed to create QBO invoice.";
-      const failedAt = nowIso();
-
-      if (invoiceWindow) {
-        invoiceWindow.close();
-      }
-
-      setTicket((prev) =>
-        prev && prev.billing
-          ? {
-              ...prev,
-              billing: {
-                ...prev.billing,
-                status: "invoice_failed",
-                invoiceSource: "qbo",
-                invoiceError: message,
-                updatedAt: failedAt,
-              },
-              updatedAt: failedAt,
-            }
-          : prev,
-      );
-
-      setBillingErr(message);
+      if (invoiceWindow) invoiceWindow.close();
+      // The external write may have succeeded: reload authoritative state, not
+      // an optimistic invoice_failed status that could encourage another create.
+      try {
+        const snap = await getDoc(doc(db, "serviceTickets", currentTicketId));
+        if (snap.exists()) {
+          const live = snap.data();
+          setTicket(prev => prev?.id === currentTicketId ? {
+            ...prev, billing: normalizeBillingPacket(live.billing),
+            status: live.status as TicketStatus, updatedAt: normalizeDateLike(live.updatedAt) || prev.updatedAt,
+          } : prev);
+          setTicketStatusEdit(live.status as TicketStatus);
+        }
+      } catch { /* Error shown below; server reservation still protects create. */ }
+      setBillingErr(`${message} Check the ticket and QuickBooks before retrying.`);
     } finally {
       setBillingSaving(false);
     }
@@ -8925,6 +9220,34 @@ async function handleStartTrip(trip: TripDoc) {
   return (
     <ProtectedPage fallbackTitle="Service Ticket Detail">
       <AppShell appUser={appUser}>
+        {!loading && ticket?.manualCloseout?.method === "no_charge" ? (
+          <Alert severity="info" variant="outlined" sx={{ mb: 2 }}>
+            <strong>No charge — {MANUAL_NO_CHARGE_REASONS[ticket.manualCloseout.reason || ""] || "No customer invoice"}</strong>
+            {ticket.manualCloseout.originalTicketId ? (
+              <Box sx={{ mt: 0.5 }}>
+                <Link href={`/service-tickets/${ticket.manualCloseout.originalTicketId}`}>Open original service ticket</Link>
+                {ticket.manualCloseout.reason === "callback" ? " · Initial attribution recorded; management review is separate." : ""}
+              </Box>
+            ) : null}
+          </Alert>
+        ) : null}
+        {!loading && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
+          <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ xs: "stretch", sm: "center" }} justifyContent="space-between">
+              <Box><Typography fontWeight={700}>Callback Management</Typography><Typography variant="body2" color="text.secondary">Review linked no-charge callbacks, attribution and recorded costs. Management only.</Typography></Box>
+              <Button variant="outlined" disabled={callbackBusy} onClick={() => loadCallbackReview(ticket.id)}>Review Callbacks</Button>
+            </Stack>
+          </Paper>
+        ) : null}
+        {!authLoading && !loading && !error && authUser?.uid && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
+          <TicketPerformanceCard
+            key={JSON.stringify([authUser.uid, ticket.id, ticket.status, ticket.updatedAt, ticket.estimatedDurationMinutes, ticket.billing?.updatedAt, ticket.billing?.qboSyncedAt, billingSaving, allocationBusy, callbackBusy, ticketEditSaving, trips.map(t => [t.id,t.updatedAt,t.status])])}
+            uid={authUser.uid}
+            ticketId={ticket.id}
+            invoiced={ticket.status === "invoiced" && ticket.billing?.status === "invoiced"}
+            sourceBusy={billingSaving || allocationBusy || callbackBusy || ticketEditSaving}
+          />
+        ) : null}
         {loading ? (
           <Alert severity="info">Loading service ticket…</Alert>
         ) : null}
@@ -11620,7 +11943,7 @@ async function handleStartTrip(trip: TripDoc) {
                           </Typography>
 
                           <Typography variant="body1">
-                            Total billed hours:{" "}
+                            Expected billable hours:{" "}
                             <strong>
                               {Number(
                                 ticket.billing.labor.totalHours || 0,
@@ -11736,6 +12059,19 @@ async function handleStartTrip(trip: TripDoc) {
                             </Button>
                           ) : null}
 
+                          {isInvoicedTicket && ticket.billing.qboInvoiceId &&
+                            ["admin", "manager"].includes(String(appUser?.role || "")) ? (
+                            <>
+                              <Button variant="outlined" startIcon={<RefreshRoundedIcon />}
+                                onClick={handleRefreshQboBillingData} disabled={billingSaving}>
+                                {billingSaving ? "Refreshing..." : "Refresh QBO Billing Data"}
+                              </Button>
+                              <Button variant="outlined" onClick={() => openSharedAllocation(ticket.id)} disabled={billingSaving || allocationBusy}>
+                                Allocate Shared Invoice
+                              </Button>
+                            </>
+                          ) : null}
+
                           {ticket.billing.invoiceError ? (
                             <Alert severity="error">
                               {ticket.billing.invoiceError}
@@ -11767,7 +12103,7 @@ async function handleStartTrip(trip: TripDoc) {
 
                           <Button
                             variant="outlined"
-                            onClick={() => markBillingStatus("invoiced")}
+                            onClick={openManualBilling}
                             disabled={billingSaving || isInvoicedTicket}
                           >
                             {billingSaving
@@ -11859,21 +12195,14 @@ async function handleStartTrip(trip: TripDoc) {
                               fontWeight={800}
                               sx={{ overflowWrap: "anywhere" }}
                             >
-                              {ticket.createdByName ||
-                                ticket.requestedByName ||
-                                (ticket.createdByUid || ticket.requestedByUid
-                                  ? middleTruncate(
-                                      ticket.createdByUid ||
-                                        ticket.requestedByUid,
-                                    )
-                                  : "System / Legacy")}
+                              {ticketCreator.createdByName}
                             </Typography>
-                            {ticket.createdByRole ? (
+                            {ticketCreator.createdByRole ? (
                               <Typography
                                 variant="caption"
                                 color="text.secondary"
                               >
-                                {ticket.createdByRole}
+                                {ticketCreator.createdByRole}
                               </Typography>
                             ) : null}
                           </Box>
@@ -11986,7 +12315,8 @@ async function handleStartTrip(trip: TripDoc) {
                         {activityEntriesForDisplay.map((entry) => {
                           const tone = getActivityTone(entry.type);
                           const actor = entry.createdByName || "System";
-                          const role = entry.createdByRole || "DC Flow";
+                          const role = entry.createdByRole ||
+                            (isTicketCreationActivity(entry) ? "Role not recorded" : "DC Flow");
 
                           return (
                             <Paper
@@ -13070,6 +13400,163 @@ async function handleStartTrip(trip: TripDoc) {
             </Dialog>
           </Stack>
         ) : null}
+        <Dialog open={!!callbackTicketId && ticket?.id === callbackTicketId && ["admin", "manager"].includes(String(appUser?.role || ""))}
+          onClose={() => { if (!callbackBusy) setCallbackTicketId(""); }} fullWidth maxWidth="md">
+          <DialogTitle>Callback Management <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>Phase 2B</Typography></DialogTitle>
+          <DialogContent dividers><Stack spacing={2}>
+            {callbackBusy ? <Alert severity="info">Loading or saving callback review…</Alert> : null}
+            {callbackError ? <Alert severity="error">{callbackError}</Alert> : null}
+            {callbackSuccess ? <Alert severity="success">{callbackSuccess}</Alert> : null}
+            {callbackView ? <>
+              <Typography>Original ticket: <Link href={`/service-tickets/${callbackView.originalTicketId}`}>{callbackView.originalCode}</Link></Typography>
+              <Alert severity="info">Only confirmed original-work issues are candidates for a future quality penalty on the original ticket. No TPS points are calculated yet. Crew hours are recorded trip payroll hours, not billable hours; material costs are known used-material costs only. Labor dollars are not estimated.</Alert>
+              {!callbackView.cases.length ? <Typography>No linked no-charge callbacks found.</Typography> : null}
+              {callbackView.cases.map(c => {
+                const draft = callbackDraft[c.ticketId] ?? { decision: c.decision, note: c.reviewNote };
+                return <Paper key={c.ticketId} variant="outlined" sx={{ p: 2 }}><Stack spacing={1.5}>
+                  <Typography fontWeight={700}><Link href={`/service-tickets/${c.ticketId}`}>{c.code}</Link> — {c.issue}</Typography>
+                  <Typography variant="body2">Initial attribution: {CALLBACK_DECISIONS[c.initialAttribution as CallbackDecision] || c.initialAttribution}</Typography>
+                  {c.note ? <Typography variant="body2">Closeout note: {c.note}</Typography> : null}
+                  <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
+                    <Box><Typography variant="caption" color="text.secondary">Completed trips</Typography><Typography fontWeight={700}>{c.cost.completedTrips}</Typography></Box>
+                    <Box><Typography variant="caption" color="text.secondary">Known crew hours</Typography><Typography fontWeight={700}>{c.cost.knownCrewHours} hrs{c.cost.crewHoursComplete ? "" : " (partial)"}</Typography></Box>
+                    <Box><Typography variant="caption" color="text.secondary">Known material cost</Typography><Typography fontWeight={700}>{manualInvoiceMoney(c.cost.knownMaterialCost)}{c.cost.materialCostComplete ? "" : " (partial)"}</Typography></Box>
+                  </Stack>
+                  {c.cost.warnings.length ? <Alert severity="warning">{c.cost.warnings.join(" ")}</Alert> : null}
+                  <Typography variant="body2">Saved determination: {CALLBACK_DECISIONS[c.decision]}{c.reviewedAt ? ` · ${c.reviewedByName || "Manager"} · ${c.reviewedAt}` : " · Not yet reviewed"}</Typography>
+                  <TextField select label="Manager determination" fullWidth size="small" value={draft.decision} disabled={callbackBusy} onChange={e => setCallbackDraft(prev => ({ ...prev, [c.ticketId]: { ...draft, decision: e.target.value as CallbackDecision } }))}>
+                    {Object.entries(CALLBACK_DECISIONS).map(([value,label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+                  </TextField>
+                  <TextField label="Review note (required)" multiline minRows={2} fullWidth value={draft.note} disabled={callbackBusy} inputProps={{ maxLength: 2000 }} onChange={e => setCallbackDraft(prev => ({ ...prev, [c.ticketId]: { ...draft, note: e.target.value } }))}/>
+                  <Button variant="contained" disabled={callbackBusy || !draft.note.trim() || draft.note.length > 2000 || (!!c.reviewedAt && draft.decision === c.decision && draft.note.trim() === c.reviewNote)} onClick={() => saveCallbackReview(c)}>Save Callback Review</Button>
+                </Stack></Paper>;
+              })}
+            </> : null}
+          </Stack></DialogContent>
+          <DialogActions><Button disabled={callbackBusy} onClick={() => loadCallbackReview(callbackTicketId)}>Reload</Button><Button disabled={callbackBusy} onClick={() => setCallbackTicketId("")}>Close</Button></DialogActions>
+        </Dialog>
+        <Dialog open={!!allocationTicketId && ticket?.id === allocationTicketId && ["admin", "manager"].includes(String(appUser?.role || ""))}
+          onClose={() => { if (!allocationBusy) setAllocationTicketId(""); }} fullWidth maxWidth="lg">
+          <DialogTitle>Allocate Shared Invoice <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>Phase 2A</Typography></DialogTitle>
+          <DialogContent dividers>
+            <Stack spacing={2}>
+              {allocationBusy ? <Alert severity="info">{allocationView ? "Verifying current invoice and saving..." : "Loading invoice allocation..."}</Alert> : null}
+              {allocationError ? <Alert severity="error">{allocationError}</Alert> : null}
+              {allocationOk ? <Alert severity="success">{allocationOk}</Alert> : null}
+              {allocationView ? <>
+                <Alert severity={allocationView.status === "allocated" ? "success" : "warning"}>
+                  Invoice #{allocationView.docNumber} · {allocationView.status === "allocated" ? "Previously allocated — changes must be saved" : "Allocation pending"}. Enter a percentage for each ticket on every financial line. Each line must total 100%. Negative labor credits and discounts retain their signs. Saving changes DCFlow records only, not QuickBooks or payroll.
+                </Alert>
+                {allocationView.reviewNote ? <Alert severity="warning">{allocationView.reviewNote}</Alert> : null}
+                {allocationView.lastSavedAt ? <Typography variant="caption" color="text.secondary">Last allocation: {allocationView.lastSavedAt}</Typography> : null}
+                <Box sx={{ overflowX: "auto" }}>
+                  <Box component="table" sx={{ width: "100%", borderCollapse: "collapse", "& th, & td": { p: 1, textAlign: "left", borderBottom: 1, borderColor: "divider", verticalAlign: "top" } }}>
+                    <thead><tr><th>Invoice line</th>{allocationView.tickets.map(t => <th key={t.id} style={{ minWidth: 155 }}><Typography fontWeight={700}>{t.code}</Typography><Typography variant="caption" component="div">{t.issue}</Typography><Typography variant="caption" color="text.secondary">Expected: {t.expectedHours ?? "—"} hrs · {manualInvoiceMoney(t.expectedMaterials)}</Typography></th>)}<th>Allocated</th></tr></thead>
+                    <tbody>{allocationView.rows.map(row => {
+                      const values = (allocationDraft[row.id] || []).map(parseShare);
+                      const sum = values.reduce<number>((n,v) => n + (v ?? 0),0);
+                      const complete = values.length === allocationView.tickets.length && values.every(v => v !== null) && sum === 10000;
+                      return <tr key={row.id}>
+                        <td style={{ minWidth: 215 }}><Typography fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{row.label}</Typography><Typography variant="body2">{manualInvoiceMoney(row.cents/100)}{row.kind === "labor" ? ` · ${row.laborMicros/1000000} hrs` : ""}</Typography><Button size="small" onClick={() => splitAllocationEvenly(row.id)} disabled={allocationBusy}>Split evenly</Button></td>
+                        {allocationView.tickets.map((t,i) => <td key={t.id}><TextField size="small" fullWidth label={`${t.code} %`} value={allocationDraft[row.id]?.[i] ?? ""} onChange={e => setAllocationShare(row.id,i,e.target.value)} disabled={allocationBusy} error={!!allocationDraft[row.id]?.[i] && values[i] === null} inputProps={{ inputMode: "decimal", maxLength: 6 }} />
+                          <Button size="small" disabled={allocationBusy} onClick={() => setAllocationDraft(prev => ({ ...prev, [row.id]: allocationView.tickets.map((_,j) => j === i ? "100" : "0") }))}>Assign all</Button></td>)}
+                        <td><Typography color={complete ? "success.main" : "error.main"} fontWeight={600}>{(sum/100).toFixed(2)}%</Typography></td>
+                      </tr>;
+                    })}</tbody>
+                  </Box>
+                </Box>
+                {allocationTotals ? <>
+                  <Typography variant="subtitle1" fontWeight={700}>Reconciled allocation preview</Typography>
+                  <Box sx={{ overflowX: "auto" }}><Box component="table" sx={{ width: "100%", borderCollapse: "collapse", "& th, & td": { p: 1, borderBottom: 1, borderColor: "divider", textAlign: "right", whiteSpace: "nowrap" }, "& th:first-of-type, & td:first-of-type": { textAlign: "left" } }}>
+                    <thead><tr>{["Ticket", "Net labor hrs", "Labor", "Materials", "Other", "Discount", "Revenue (excl. tax)", "Tax", "Total"].map(h => <th key={h}>{h}</th>)}</tr></thead>
+                    <tbody>{allocationTotals.map(t => <tr key={t.ticketId}><td>{allocationView.tickets.find(x => x.id === t.ticketId)?.code}</td><td>{t.laborMicros/1000000}</td>{[t.laborCents,t.materialCents,t.otherCents,t.discountCents,t.revenueCents,t.taxCents,t.totalCents].map((v,i) => <td key={i}>{manualInvoiceMoney(v/100)}</td>)}</tr>)}
+                    <tr><td><strong>Invoice total</strong></td><td>{allocationTotals.reduce((n,t) => n+t.laborMicros,0)/1000000}</td>{(["laborCents","materialCents","otherCents","discountCents","revenueCents","taxCents","totalCents"] as const).map(k => <td key={k}><strong>{manualInvoiceMoney(allocationTotals.reduce((n,t) => n+t[k],0)/100)}</strong></td>)}</tr></tbody>
+                  </Box></Box>
+                  <Alert severity="success">Every line is fully allocated. The server will verify the current invoice again before saving.</Alert>
+                </> : <Alert severity="info">Complete each row to exactly 100% to see the reconciled totals and enable Save.</Alert>}
+              </> : null}
+            </Stack>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => openSharedAllocation(allocationTicketId)} disabled={allocationBusy}>Reload</Button>
+            <Button onClick={() => setAllocationTicketId("")} disabled={allocationBusy}>Close</Button>
+            <Button variant="contained" onClick={saveSharedAllocation} disabled={allocationBusy || !allocationShares || !allocationView}>Save Allocation</Button>
+          </DialogActions>
+        </Dialog>
+        <Dialog open={!!manualTicketId && ticket?.id === manualTicketId && canBill} onClose={() => { if (!manualBusy) setManualTicketId(""); }} fullWidth maxWidth="sm">
+          <DialogTitle>Mark Invoiced Manually <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>Phase 2B</Typography></DialogTitle>
+          <DialogContent dividers>
+            <Stack spacing={2}>
+              <RadioGroup value={manualMode} onChange={e => { setManualMode(e.target.value as "invoice" | "no_charge"); setManualError(""); setManualPreview(null); }}>
+                <FormControlLabel value="invoice" control={<Radio />} label="Existing QuickBooks invoice" disabled={manualBusy} />
+                <FormControlLabel value="no_charge" control={<Radio />} label="No charge / no invoice" disabled={manualBusy} />
+              </RadioGroup>
+              {manualMode === "invoice" ? (
+                <Stack spacing={2}>
+                  <TextField label="QBO invoice number" value={manualNumber} onChange={e => { setManualNumber(e.target.value); setManualPreview(null); setManualError(""); }} disabled={manualBusy} fullWidth inputProps={{ maxLength: 100 }} />
+                  <Button variant="outlined" onClick={previewManualInvoice} disabled={manualBusy || !manualNumber.trim()}>Look Up Invoice</Button>
+                  {manualPreview ? (
+                    <Paper variant="outlined" sx={{ p: 2 }}>
+                      <Stack spacing={1}>
+                        <Typography variant="subtitle1" fontWeight={800}>Invoice #{manualPreview.invoice.docNumber}</Typography>
+                        <Typography variant="body2">{manualPreview.invoice.customerName || "Verified customer"} · {manualPreview.invoice.date || "Date not supplied"}</Typography>
+                        <Divider />
+                        {[
+                          ["Labor hours", manualPreview.invoice.laborHours === null ? "Not supplied" : String(manualPreview.invoice.laborHours)],
+                          ["Labor revenue", manualInvoiceMoney(manualPreview.invoice.laborRevenue, manualPreview.invoice.currency)],
+                          ["Materials revenue", manualInvoiceMoney(manualPreview.invoice.materialRevenue, manualPreview.invoice.currency)],
+                          ["Other sales items", manualInvoiceMoney(manualPreview.invoice.otherRevenue, manualPreview.invoice.currency)],
+                          ["Discount amount", manualInvoiceMoney(manualPreview.invoice.discountAmount, manualPreview.invoice.currency)],
+                          ["Sales tax", manualInvoiceMoney(manualPreview.invoice.tax, manualPreview.invoice.currency)],
+                          ["Revenue excluding tax", manualInvoiceMoney(manualPreview.invoice.revenueExcludingTax, manualPreview.invoice.currency)],
+                          ["Invoice total", manualInvoiceMoney(manualPreview.invoice.total, manualPreview.invoice.currency)],
+                        ].map(([label, value]) => <Stack key={label} direction="row" justifyContent="space-between" spacing={2}><Typography variant="body2">{label}</Typography><Typography variant="body2" fontWeight={700}>{value}</Typography></Stack>)}
+                        {manualPreview.linkedTicketCount > 0 ? <Alert severity="warning">Shared invoice: already linked to {manualPreview.linkedTicketCount} other ticket(s). Revenue allocation will remain pending; the full invoice will not be assigned to this ticket.</Alert> : null}
+                        {manualPreview.invoice.needsClassificationReview ? <Alert severity="info">Some invoice lines need classification review before TPS can use them.</Alert> : null}
+                      </Stack>
+                    </Paper>
+                  ) : null}
+                </Stack>
+              ) : (
+                <Stack spacing={2}>
+                  <Alert severity="info">Closes the ticket as invoiced without creating a QuickBooks invoice. Actual billed revenue is recorded as zero.</Alert>
+                  <TextField select label="Reason" value={manualReason} onChange={e => { setManualReason(e.target.value); setManualOriginal(""); setManualAttribution("unsure"); }} disabled={manualBusy} fullWidth>
+                    <MenuItem value="" disabled>Select a reason</MenuItem>
+                    {Object.entries(MANUAL_NO_CHARGE_REASONS).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+                  </TextField>
+                  {manualReason === "callback" ? <>
+                    <TextField select label="Original service ticket" value={manualOriginal} onChange={e => setManualOriginal(e.target.value)} disabled={manualBusy || !manualVersion} fullWidth SelectProps={{ MenuProps: { PaperProps: { sx: { maxHeight: 350 } } } }}>
+                      <MenuItem value="" disabled>Select original ticket</MenuItem>
+                      {manualHistory.map(item => <MenuItem key={item.id} value={item.id} sx={{ whiteSpace: "normal" }}>{item.code} — {item.issue} {item.date ? `(${item.date.slice(0, 10)})` : ""}</MenuItem>)}
+                    </TextField>
+                    {manualVersion && !manualHistory.length ? <Alert severity="warning">No eligible original service ticket found for this customer. Review the service history before closing this callback.</Alert> : null}
+                    <TextField select label="Callback attribution" value={manualAttribution} onChange={e => setManualAttribution(e.target.value)} disabled={manualBusy} fullWidth>
+                      <MenuItem value="original_work">Original work</MenuItem><MenuItem value="unrelated">Unrelated / new problem</MenuItem><MenuItem value="unsure">Unsure — manager review</MenuItem>
+                    </TextField>
+                  </> : null}
+                  <TextField label={manualReason === "other" ? "Note (required)" : "Note (optional)"} multiline minRows={2} value={manualNote} onChange={e => setManualNote(e.target.value)} disabled={manualBusy} fullWidth inputProps={{ maxLength: 2000 }} />
+                </Stack>
+              )}
+              {manualBusy ? <Typography variant="body2" color="text.secondary">Working…</Typography> : null}
+              {manualHistoryError && (manualMode === "no_charge" || !manualPreview) ? (
+                <Alert severity="error">
+                  <Stack spacing={1}>
+                    <Typography variant="body2">Unable to verify ticket history: {manualHistoryError}</Typography>
+                    <Typography variant="body2">You can choose a no-charge reason, but confirmation requires verified ticket information.</Typography>
+                    <Button variant="outlined" size="small" onClick={() => loadManualBillingHistory(manualTicketId)} disabled={manualBusy || !manualTicketId} sx={{ alignSelf: "flex-start" }}>Retry Ticket History</Button>
+                  </Stack>
+                </Alert>
+              ) : null}
+              {manualError ? <Alert severity="error">{manualError}</Alert> : null}
+            </Stack>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setManualTicketId("")} disabled={manualBusy}>Cancel</Button>
+            <Button variant="contained" onClick={confirmManualBilling} disabled={manualBusy || (manualMode === "invoice" ? !manualPreview : !manualVersion || !manualReason || (manualReason === "callback" && !manualOriginal) || (manualReason === "other" && !manualNote.trim()))}>
+              {manualMode === "invoice" ? "Confirm & Mark Invoiced" : "Confirm No Charge"}
+            </Button>
+          </DialogActions>
+        </Dialog>
       </AppShell>
     </ProtectedPage>
   );
