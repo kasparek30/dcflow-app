@@ -1,4 +1,4 @@
-import type { TPSInput, TPSResult } from './tps-score';
+import { MATERIAL_TARGET_MARKUP, type TPSInput, type TPSResult } from './tps-score';
 export type Lead={uid:string;name:string};
 export type ReportRow={ticketId:string;ticketCode:string;firstInvoicedAt:string;issue:string;primaryLeads:Lead[];input:TPSInput|null;result:TPSResult|null;policyVersion:string|null;snapshot:'current'|'stale'|'unsaved'|'unknown';calculatedAt:string|null;invoiceSyncedAt:string|null;error:string|null};
 export type Cursor={date:string;id:string};
@@ -20,7 +20,7 @@ export function summarize(rows:ReportRow[],policyVersion:string|null){
     if(i.billingStatus==='verified'){
       if(finite(i.revenueExcludingTax)&&finite(i.actualCrewHours)&&i.actualCrewHours>0){revenue+=i.revenueExcludingTax;crew+=i.actualCrewHours;revenueCount++;}
       if(finite(i.netBilledLaborHours)&&finite(i.actualPrimaryHours)&&i.actualPrimaryHours>0){netHours+=i.netBilledLaborHours;primary+=i.actualPrimaryHours;unrecoveredHours+=Math.max(0,i.actualPrimaryHours-i.netBilledLaborHours);laborCount++;}
-      if(finite(i.billedMaterialRevenue)&&finite(i.expectedMaterialSell)&&i.expectedMaterialSell>0){matActual+=i.billedMaterialRevenue;matExpected+=i.expectedMaterialSell;matCount++;}
+      if(finite(i.billedMaterialRevenue)&&finite(i.companyMaterialCost)&&i.companyMaterialCost>0){matActual+=i.billedMaterialRevenue;matExpected+=i.companyMaterialCost*(1+MATERIAL_TARGET_MARKUP);matCount++;}
     }
     if(finite(m?.confirmedCallbacks)&&finite(m?.unresolvedCallbacks)){callbacks+=m.confirmedCallbacks;callbackPending+=m.unresolvedCallbacks;callbackKnown++;if(m.unresolvedCallbacks===0){resolutionKnown++;if(m.confirmedCallbacks===0)firstTimeResolved++;}if(finite(m.reworkHours)&&m.reworkHours>=0){reworkHours+=m.reworkHours;reworkKnown++;}}
   }

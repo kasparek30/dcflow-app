@@ -1,0 +1,10 @@
+const assert=require('node:assert/strict'),path=require('node:path');
+const {dashboardTPSDates,dashboardTPSRanges,summarizeDashboardTPS,dashboardTPSReason}=require(path.resolve(process.argv[2]));
+const dates=dashboardTPSDates(new Date('2027-01-15T03:00:00Z'));
+assert.deepEqual(dates,{from:'2026-12-16',sevenFrom:'2027-01-08',to:'2027-01-14'});
+assert.deepEqual(dashboardTPSRanges(dates),[{from:'2026-12-16',to:'2027-01-14'},{from:'2026-11-30',to:'2026-12-15'}]);
+console.log('PASS Central date ranges and persistent backlog');
+const row=(id,date,score,snapshot='current',status='scored')=>({ticketId:id,firstInvoicedAt:date+'T12:00:00.000Z',result:{status,score},snapshot,policyVersion:'p',error:null});
+const rows=[row('old','2026-12-01',null,'unsaved','provisional'),row('recent','2027-01-13',90),row('month','2026-12-20',80),row('unsaved','2027-01-14',100,'unsaved'),row('stale','2027-01-10',100,'stale'),row('nocharge','2027-01-10',null,'current','excluded'),row('before','2026-11-29',null,'unsaved','pending')];
+const s=summarizeDashboardTPS(rows,'p',dates);assert.equal(s.average,85);assert.equal(s.seven.average,90);assert.equal(s.scored,2);assert.equal(s.eligible,4);assert.equal(s.excluded,1);assert.equal(s.seven.eligible,3);assert.deepEqual(s.queue.map(r=>r.ticketId),['old','stale','unsaved']);console.log('PASS distinct 30/7 day averages, coverage, exclusions and oldest-first backlog');
+assert.equal(summarizeDashboardTPS(rows,null,dates).average,null);assert.equal(dashboardTPSReason({...rows[0],input:{eligibility:'billable',companyMaterialCost:null}}),'Company material cost missing');console.log('PASS no approved policy or missing cost cannot masquerade as scored');

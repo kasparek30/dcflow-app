@@ -18,6 +18,8 @@ type TicketView = {
   policyApproved: boolean;
   expectedMinutes: number | null;
   expectedSell: number | null;
+  canEditMaterialCost: boolean;
+  materialCostRecord: {updatedAt:string;updatedByName:string}|null;
   noMaterialsEvidence: boolean;
   invoiceSyncedAt: string | null;
   targetConfirmation: { confirmedAt?: string; confirmedByName?: string; note?: string } | null;
@@ -63,21 +65,26 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
   const [loadedAt,setLoadedAt]=useState<string|null>(null);
   const [estimate,setEstimate]=useState(false),[noMaterials,setNoMaterials]=useState(false),[note,setNote]=useState('');
   const [reviewOpen,setReviewOpen]=useState(false);
+  const [materialCost,setMaterialCost]=useState(''),[confirmZero,setConfirmZero]=useState(false);
+  const costCents=/^\d+(\.\d{1,2})?$/.test(materialCost.trim())?Math.round(Number(materialCost)*100):null;
+  const validCost=costCents!==null&&Number.isSafeInteger(costCents)&&costCents>=0&&costCents<=10000000000&&(costCents!==0||confirmZero);
   const sequence=useRef(0), running=useRef(false);
   useEffect(()=>()=>{sequence.current++;running.current=false;},[]);
   const apply=(next:TicketView)=>{
-    setView(next);setLoadedAt(new Date().toISOString());setEstimate(next.input.estimateConfirmed);setNoMaterials(next.input.noMaterialsConfirmed);setNote('');setReviewOpen(false);
+    setMaterialCost(next.input.companyMaterialCost===null?'':String(next.input.companyMaterialCost));setConfirmZero(false);setView(next);setLoadedAt(new Date().toISOString());setEstimate(next.input.estimateConfirmed);setNoMaterials(next.input.noMaterialsConfirmed);setNote('');setReviewOpen(false);
   };
-  async function run(action:'ticket_view'|'confirm_targets'|'calculate_save') {
+  async function run(action:'ticket_view'|'confirm_targets'|'save_material_cost'|'calculate_save') {
     if(running.current||sourceBusy||!invoiced) return;
     if(action!=='ticket_view'&&!view) return;
     if(action==='confirm_targets'&&(!canConfirm||!note.trim()||!reviewOpen)) return;
+    if(action==='save_material_cost'&&(!view?.canEditMaterialCost||!validCost))return;
     if(action==='calculate_save'&&(!canSave||reviewOpen)) return;
     const id=++sequence.current;running.current=true;setBusy(true);setError('');setMessage('');
     // Capture only the server revision and management's explicit target decisions.
     const payload:Record<string,unknown>={action};
     if(action!=='ticket_view')payload.revision=view!.revision;
     if(action==='confirm_targets')Object.assign(payload,{estimateConfirmed:estimate,noMaterialsConfirmed:noMaterials,note:note.trim()});
+    if(action==='save_material_cost')Object.assign(payload,{costCents,confirmZero});
     setView(null);setLoadedAt(null);setReviewOpen(false);
     let writeConfirmed=false;
     try {
@@ -85,7 +92,7 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
       if(sequence.current!==id)return;
       if(action==='ticket_view'){apply(parseView(data,ticketId));return;}
       writeConfirmed=true;
-      setMessage(action==='confirm_targets'?'Target review saved.':data.unchanged?'This exact score snapshot was already saved.':'TPS snapshot saved.');
+      setMessage(action==='confirm_targets'?'Target review saved.':action==='save_material_cost'?'Company material cost saved. Review the refreshed TPS and save the snapshot if needed.':data.unchanged?'This exact score snapshot was already saved.':'TPS snapshot saved.');
       const fresh=await request(uid,ticketId,{action:'ticket_view'});
       if(sequence.current===id)apply(parseView(fresh,ticketId));
     } catch(e) {
@@ -99,11 +106,11 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
   const result=view?.result;
   const notices=view?[...new Set([...view.result.blockers,...view.warnings])]:[];
   const metrics=view?[
-    ['Recorded expected duration',numeric(view.input.expectedHours,' hrs')],['Primary confirmed worked hours',numeric(view.input.actualPrimaryHours,' hrs')],['Actual crew duration (net timer)',numeric(view.input.actualCrewDurationHours,' hrs')],['Combined employee hours',numeric(view.input.actualCrewHours,' hrs')],['Net billed labor hours',numeric(view.input.netBilledLaborHours,' hrs')],['Net billed labor revenue',money(view.input.netBilledLaborRevenue)],['Expected material sell',money(view.input.expectedMaterialSell)],['Actual material revenue',money(view.input.billedMaterialRevenue)],['Revenue before sales tax',money(view.input.revenueExcludingTax)],['Revenue per employee labor hour (info)',money(view.result.metrics.revenuePerCrewHour)],['Unrecovered labor hours',numeric(view.input.billingStatus==='verified'&&typeof view.input.actualPrimaryHours==='number'&&typeof view.input.netBilledLaborHours==='number'?Math.max(0,view.input.actualPrimaryHours-view.input.netBilledLaborHours):null,' hrs')],['Labor realization',percent(view.result.metrics.laborRealization)],['Material recovery',percent(view.result.metrics.materialRecovery)],['Confirmed attributable callbacks',numeric(view.result.metrics.confirmedCallbacks)],['Unresolved callbacks',numeric(view.result.metrics.unresolvedCallbacks)],['Attributable rework duration',numeric(view.result.metrics.reworkHours,' hrs')],['Rework / original duration',percent(view.result.metrics.reworkRatio)],['Quality deduction',numeric(view.result.metrics.qualityPenalty,' pts')],['Estimated rework labor value',money(typeof view.result.metrics.reworkHours==='number'?view.result.metrics.reworkHours*150:null)]
+    ['Recorded expected duration',numeric(view.input.expectedHours,' hrs')],['Primary confirmed worked hours',numeric(view.input.actualPrimaryHours,' hrs')],['Actual crew duration (net timer)',numeric(view.input.actualCrewDurationHours,' hrs')],['Combined employee hours',numeric(view.input.actualCrewHours,' hrs')],['Net billed labor hours',numeric(view.input.netBilledLaborHours,' hrs')],['Net billed labor revenue',money(view.input.netBilledLaborRevenue)],['Company material cost',money(view.input.companyMaterialCost)],['Material gross profit / loss',money(view.result.metrics.materialGrossProfit)],['Material markup',percent(view.result.metrics.materialMarkup)],['Actual material revenue',money(view.input.billedMaterialRevenue)],['Revenue before sales tax',money(view.input.revenueExcludingTax)],['Revenue per employee labor hour (info)',money(view.result.metrics.revenuePerCrewHour)],['Unrecovered labor hours',numeric(view.input.billingStatus==='verified'&&typeof view.input.actualPrimaryHours==='number'&&typeof view.input.netBilledLaborHours==='number'?Math.max(0,view.input.actualPrimaryHours-view.input.netBilledLaborHours):null,' hrs')],['Labor realization',percent(view.result.metrics.laborRealization)],['Material target recovery',percent(view.result.metrics.materialRecovery)],['Confirmed attributable callbacks',numeric(view.result.metrics.confirmedCallbacks)],['Unresolved callbacks',numeric(view.result.metrics.unresolvedCallbacks)],['Attributable rework duration',numeric(view.result.metrics.reworkHours,' hrs')],['Rework / original duration',percent(view.result.metrics.reworkRatio)],['Quality deduction',numeric(view.result.metrics.qualityPenalty,' pts')],['Estimated rework labor value',money(typeof view.result.metrics.reworkHours==='number'?view.result.metrics.reworkHours*150:null)]
   ]:[];
-  return <Paper variant="outlined" sx={{p:2,mb:2}}><Stack spacing={2}>
+  return <Paper id="ticket-performance-score" variant="outlined" sx={{p:2,mb:2,scrollMarginTop:100}}><Stack spacing={2}>
     <Stack direction={{xs:'column',sm:'row'}} spacing={1} justifyContent="space-between" alignItems={{xs:'stretch',sm:'center'}}>
-      <Box><Typography variant="h6" fontWeight={700}>Ticket Performance Score (TPS)</Typography><Typography variant="body2" color="text.secondary">Management only · 100-point score · Version 6.2</Typography></Box>
+      <Box><Typography variant="h6" fontWeight={700}>Ticket Performance Score (TPS)</Typography><Typography variant="body2" color="text.secondary">Management only · 100-point score · Version 6.3</Typography></Box>
       <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
         <Button component={Link} href="/admin/tps-settings" size="small">TPS Settings</Button>
         <Button component={Link} href="/admin/tps-reports" size="small">TPS Reports</Button>
@@ -132,6 +139,17 @@ export default function TicketPerformanceCard({uid,ticketId,invoiced,sourceBusy}
       </Stack>
       {!view.policyApproved&&<Alert severity="warning">Approve management scoring policy in TPS Settings before saving a snapshot.</Alert>}
       {notices.length>0&&<Alert severity={result.status==='excluded'?'info':'warning'}><Typography variant="body2" fontWeight={600}>Review / missing information</Typography>{notices.map(n=><Typography key={n} variant="body2" sx={{mt:.5}}>• {n}</Typography>)}</Alert>}
+      {view.input.eligibility==='billable'&&<Paper variant="outlined" sx={{p:1.5}}><Stack spacing={1}>
+        <Typography fontWeight={700}>Company Material Cost</Typography>
+        <Typography variant="body2" color="text.secondary">Temporary admin entry: total cost of materials consumed on this ticket, including linked special orders once only. Use 0 only if verified. Does not change customer pricing or QuickBooks.</Typography>
+        {view.materialCostRecord&&<Typography variant="caption" color="text.secondary">Last entered by {view.materialCostRecord.updatedByName} · {dateText(view.materialCostRecord.updatedAt)}</Typography>}
+        {view.canEditMaterialCost?<>
+          <Stack direction={{xs:'column',sm:'row'}} spacing={1} alignItems={{xs:'stretch',sm:'center'}}><TextField size="small" label="Total company cost ($)" value={materialCost} onChange={e=>{setMaterialCost(e.target.value);setConfirmZero(false);}} disabled={busy||sourceBusy} inputProps={{inputMode:'decimal'}}/><Button variant="contained" disabled={busy||sourceBusy||!validCost} onClick={()=>void run('save_material_cost')}>Save cost & recalculate</Button></Stack>
+          {costCents===0&&<FormControlLabel control={<Checkbox checked={confirmZero} onChange={e=>setConfirmZero(e.target.checked)}/>} label="I confirm zero company material cost"/>}
+        </>:<Typography variant="body2">{money(view.input.companyMaterialCost)} · Only an admin can edit this amount.</Typography>}
+        <Typography variant="body2">Actual QBO materials (before tax): {money(view.input.billedMaterialRevenue)} · Gross profit/loss: {money(view.result.metrics.materialGrossProfit)}</Typography>
+        {typeof view.result.metrics.materialMarkup==='number'&&view.result.metrics.materialMarkup<.10&&<Alert severity={view.result.metrics.materialMarkup<0?'error':'warning'}>{view.result.metrics.materialMarkup<0?'Materials sold below company cost.':'Material markup below 10% minimum.'}</Alert>}
+      </Stack></Paper>}
       <Divider/>
       <Typography fontWeight={700}>Source metrics</Typography>
       <Box sx={{display:'grid',gridTemplateColumns:{xs:'1fr',sm:'repeat(2,minmax(0,1fr))',lg:'repeat(3,minmax(0,1fr))'},gap:1}}>{metrics.map(([label,value])=><Box key={label} sx={{border:1,borderColor:'divider',borderRadius:1,p:1.25,minWidth:0}}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography fontWeight={600}>{value}</Typography></Box>)}</Box>

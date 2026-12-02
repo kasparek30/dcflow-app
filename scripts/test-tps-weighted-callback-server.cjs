@@ -11,11 +11,11 @@ const data=new Map(),revs=new Map();let seq=0;
 function put(p,v){data.set(p,v);revs.set(p,++seq);}
 const ref=p=>({path:p,id:p.split('/').at(-1),collection:n=>collection(p+'/'+n)});
 const snap=p=>({id:p.split('/').at(-1),ref:ref(p),exists:data.has(p),data:()=>data.get(p),updateTime:data.has(p)?{seconds:revs.get(p),nanoseconds:0}:null});
-function collection(p){return {doc:id=>ref(p+'/'+(id??'new')),where:(field,op,value)=>({limit:n=>({query:p,field,value,limit:n})})};}
-const db={collection,runTransaction:async f=>f({get:async r=>{if(r.path)return snap(r.path);const docs=[...data.keys()].filter(p=>p.startsWith(r.query+'/')&&p.split('/').length===r.query.split('/').length+1&&r.field.split('.').reduce((v,k)=>v?.[k],data.get(p))===r.value).slice(0,r.limit).map(snap);return {docs,size:docs.length};}})};
+function collection(p){return {doc:id=>ref(p+'/'+(id??('new'+(++seq)))),where:(field,op,value)=>({limit:n=>({query:p,field,value,limit:n})})};}
+const db={collection,runTransaction:async f=>f({set:(r,v)=>put(r.path,v),create:(r,v)=>{assert.ok(!data.has(r.path));put(r.path,v);},get:async r=>{if(r.path)return snap(r.path);const docs=[...data.keys()].filter(p=>p.startsWith(r.query+'/')&&p.split('/').length===r.query.split('/').length+1&&r.field.split('.').reduce((v,k)=>v?.[k],data.get(p))===r.value).slice(0,r.limit).map(snap);return {docs,size:docs.length};}})};
 const closed={active:true,status:'invoiced',billing:{status:'invoiced'},customerId:'customer'};
 const trip=(id,minutes,employeeHours)=>({status:'complete',link:{serviceTicketId:id},timerElapsedMinutes:minutes,submittedHoursAuthoritative:true,closeoutHours:employeeHours,crewConfirmed:{primaryTechUid:'p',helperUid:'h'},crewHoursByUid:{p:employeeHours,h:employeeHours},noMaterialsUsed:true});
-put('users/manager',{active:true,role:'manager'});put('tpsSettings/current',{engineVersion:'6.2',policy:{callbackPenalty:2,callbackReworkPenalty:10},policyVersion:'policy'});
+put('users/manager',{active:true,role:'manager'});put('tpsSettings/current',{engineVersion:'6.3',policy:{callbackPenalty:2,callbackReworkPenalty:10},policyVersion:'policy'});
 put('serviceTickets/orig',{...closed,estimatedDurationMinutes:480});put('ticketBillingRecords/orig',{ticketId:'orig',customerId:'customer',method:'qbo_created'});put('trips/original',trip('orig',480,8));
 function callback(id,minutes,decision){put('serviceTickets/'+id,{...closed,manualCloseout:{method:'no_charge',reason:'callback',originalTicketId:'orig'}});put('ticketBillingRecords/'+id,{ticketId:id,customerId:'customer',method:'no_charge',invoiceRecordId:null,actualRevenue:0,noChargeReason:'callback',originalTicketId:'orig'});put('callbackReviews/'+id,{callbackTicketId:id,originalTicketId:'orig',customerId:'customer',decision});put('trips/'+id,trip(id,minutes,1));}
 callback('cb1',60,'original_work');callback('defect',600,'product_defect');
@@ -24,4 +24,17 @@ const view=async()=> (await handleTPS(db,actor,{action:'ticket_view',ticketId:'o
 put('tpsScores/orig',{sourceRevision:a.revision,snapshotId:'old'});put('trips/cb1',trip('cb1',120,2));const b=await view();assert.equal(b.result.metrics.qualityPenalty,4.5);assert.equal(b.previousSnapshot.stale,true);assert.notEqual(a.revision,b.revision);console.log('PASS callback timer change invalidates prior snapshot');
 callback('cb2',60,'unsure');const c=await view();assert.equal(c.result.parts.find(p=>p.key==='quality').points,null);console.log('PASS unresolved callback prevents final quality');
 put('callbackReviews/cb2',{callbackTicketId:'cb2',originalTicketId:'orig',customerId:'customer',decision:'original_work'});put('trips/cb2',trip('cb2',undefined,1));const d=await view();assert.equal(d.result.metrics.reworkHours,null);assert.equal(d.result.parts.find(p=>p.key==='quality').points,null);console.log('PASS missing timer cannot award a complete score');
-console.log('4 weighted callback server mock checks passed.');})().catch(e=>{console.error(e);process.exitCode=1;});
+console.log('4 weighted callback server mock checks passed.');
+const admin={uid:'admin',role:'admin',name:'Admin'};put('users/admin',{active:true,role:'admin'});
+const adminView=async()=> (await handleTPS(db,admin,{action:'ticket_view',ticketId:'orig'})).view;
+const before=await adminView();assert.equal(before.canEditMaterialCost,true);assert.equal(before.input.companyMaterialCost,null);
+const save=(actor,body)=>handleTPS(db,actor,{action:'save_material_cost',ticketId:'orig',revision:before.revision,...body});
+await assert.rejects(()=>save(actor,{costCents:5000}),e=>e.status===403);
+await assert.rejects(()=>save({...admin,role:'admin',uid:'manager'},{costCents:5000}),e=>e.status===403);
+console.log('PASS only current admins may write material cost');
+for(const bad of [null,-1,1.5,'5000',Infinity])await assert.rejects(()=>save(admin,{costCents:bad}),e=>e.status===400);
+await assert.rejects(()=>save(admin,{costCents:0}),e=>e.status===400);console.log('PASS invalid and unconfirmed zero costs rejected');
+await save(admin,{costCents:5000});const after=await adminView();assert.equal(after.input.companyMaterialCost,50);assert.equal(after.materialCostRecord.updatedByName,'Admin');assert.notEqual(after.revision,before.revision);assert.equal([...data.keys()].filter(k=>k.startsWith('tpsMaterialCosts/orig/history/')).length,1);assert.equal(data.get('serviceTickets/orig').status,'invoiced');console.log('PASS private audited cost record changes scoring revision without modifying service ticket');
+await assert.rejects(()=>save(admin,{costCents:100}),e=>e.status===409);console.log('PASS outdated revision cannot overwrite cost');
+await handleTPS(db,admin,{action:'save_material_cost',ticketId:'orig',revision:after.revision,costCents:0,confirmZero:true});assert.equal((await adminView()).input.companyMaterialCost,0);assert.equal([...data.keys()].filter(k=>k.startsWith('tpsMaterialCosts/orig/history/')).length,2);console.log('PASS explicit zero and cost correction preserved in history');
+console.log('5 material cost server mock checks passed.');})().catch(e=>{console.error(e);process.exitCode=1;});

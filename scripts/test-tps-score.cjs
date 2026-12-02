@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { calculateTPS } = require(path.resolve(process.argv[2] || 'tps-score-test-output/tps-score.js'));
-const base = { eligibility:'billable',expectedHours:3,estimateConfirmed:true,actualPrimaryHours:2.5,actualCrewHours:2.5,actualCrewDurationHours:2.5,billingStatus:'verified',netBilledLaborHours:3,netBilledLaborRevenue:450,expectedMaterialSell:100,billedMaterialRevenue:100,noMaterialsConfirmed:false,revenueExcludingTax:550,callbacks:[] };
+const base = { eligibility:'billable',expectedHours:3,estimateConfirmed:true,actualPrimaryHours:2.5,actualCrewHours:2.5,actualCrewDurationHours:2.5,billingStatus:'verified',netBilledLaborHours:3,netBilledLaborRevenue:450,expectedMaterialSell:100,companyMaterialCost:75,billedMaterialRevenue:100,noMaterialsConfirmed:false,revenueExcludingTax:550,callbacks:[] };
 // Illustrative targets ONLY, not management-approved defaults.
 const policy = { callbackPenalty:2,callbackReworkPenalty:10 };
 const calc = (over={}, p=policy) => calculateTPS({...base,...over},p);
@@ -17,9 +17,11 @@ test('missing allocation blocks financial components',()=>{const r=calc({billing
 test('unmapped lines block financial components',()=>{assert.equal(calc({billingStatus:'classification_pending'}).score,null);});
 test('no-charge recovery excluded',()=>{assert.equal(calc({eligibility:'no_charge'}).status,'excluded');assert.equal(calc({eligibility:'no_charge'}).score,null);});
 test('not-ready ticket pending',()=>{assert.equal(calc({eligibility:'not_ready'}).status,'pending');});
-test('no material job only full points when confirmed',()=>{assert.equal(component(calc({expectedMaterialSell:0,billedMaterialRevenue:0,noMaterialsConfirmed:true}),'materials'),25);assert.equal(component(calc({expectedMaterialSell:0,billedMaterialRevenue:0}),'materials'),null);});
-test('material recovery capped and negative credits floored',()=>{assert.equal(component(calc({billedMaterialRevenue:105}),'materials'),25);assert.equal(component(calc({billedMaterialRevenue:-5}),'materials'),0);});
-test('missing costs not inferred as zero expected sell',()=>{assert.equal(component(calc({expectedMaterialSell:null}),'materials'),null);});
+test('explicit zero cost and zero revenue earns full points; missing cost never zero',()=>{assert.equal(component(calc({companyMaterialCost:0,billedMaterialRevenue:0}),'materials'),25);assert.equal(component(calc({companyMaterialCost:null,billedMaterialRevenue:0}),'materials'),null);assert.equal(component(calc({companyMaterialCost:0,billedMaterialRevenue:10}),'materials'),null);});
+test('material score uses 30% markup, signed credits and cap',()=>{for(const [billed,points] of [[130,25],[110,21.15],[100,19.23],[75,14.42],[0,0],[-5,0],[200,25]])assert.equal(component(calc({companyMaterialCost:100,billedMaterialRevenue:billed}),'materials'),points);});
+test('copper sulfate below cost',()=>{const r=calc({companyMaterialCost:50,billedMaterialRevenue:10});assert.equal(component(r,'materials'),3.85);assert.equal(r.metrics.materialGrossProfit,-40);assert.equal(r.metrics.materialMarkup,-.8);});
+test('invalid cost and missing cost remain pending',()=>{for(const v of [null,-1,NaN,Infinity,undefined])assert.equal(component(calc({companyMaterialCost:v}),'materials'),null);});
+test('old expected selling price does not determine material score',()=>{assert.equal(component(calc({expectedMaterialSell:null}),'materials'),25);});
 test('8h original, 1h rework: 96.75; unrelated and defect durations excluded',()=>{const r=calc({actualCrewDurationHours:8,callbacks:[{id:'a',decision:'original_work',crewDurationHours:1},{id:'b',decision:'product_defect',crewDurationHours:100},{id:'c',decision:'unrelated',crewDurationHours:null}]});assert.equal(component(r,'quality'),16.75);assert.equal(r.score,96.75);assert.equal(r.metrics.reworkHours,1);assert.equal(r.metrics.reworkRatio,.125);assert.equal(r.metrics.qualityPenalty,3.25);});
 test('multiple confirmed callbacks quality floors at zero',()=>{const r=calc({callbacks:['a','b','c'].map(id=>({id,decision:'original_work',crewDurationHours:2}))});assert.equal(component(r,'quality'),0);});
 test('unreviewed callback blocks final score',()=>{const r=calc({callbacks:[{id:'a',decision:'unsure'}]});assert.equal(component(r,'quality'),null);assert.equal(r.score,null);});

@@ -65,7 +65,9 @@ import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import AppShell from "../../components/AppShell";
 import ProtectedPage from "../../components/ProtectedPage";
 import { useAuthContext } from "../../src/context/auth-context";
-import { db } from "../../src/lib/firebase";
+import { auth, db } from "../../src/lib/firebase";
+import type { Cursor, ReportPage, ReportRow } from "../../src/lib/tps-report";
+import { dashboardTPSDates, dashboardTPSRanges, dashboardTPSReason, summarizeDashboardTPS, TPS_REVIEW_START } from "./tps-dashboard-summary";
 
 declare global {
   interface Window {
@@ -3115,20 +3117,146 @@ function MyStaffHoursSection({
 }
 
 
-type DashboardSectionId = "staff" | "review" | "material" | "follow" | "service_parts" | "field" | "glance" | "projects";
+function DashboardTPSSection({ uid }: { uid: string }) {
+  const [reload, setReload] = useState(0);
+  const [showAll, setShowAll] = useState(false);
+  const [state, setState] = useState<{
+    rows: ReportRow[]; policy: string | null; approved: boolean;
+    complete: boolean; recentComplete: boolean; from: string; sevenFrom: string; to: string; asOf: string;
+  } | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setBusy(true); setError(""); setState(null); setShowAll(false);
+    async function load() {
+      const dates = dashboardTPSDates();
+      const rows: ReportRow[] = [];
+      let cursor: Cursor | null = null;
+      let policy: string | null = null;
+      let approved = false;
+      let asOf = "";
+      let pages = 0;
+      // Same bounded report API as the management reporting page. No writes or QBO refreshes.
+      const user = auth.currentUser;
+      if (!user || user.uid !== uid) throw new Error("Sign in again to load TPS.");
+      const ranges=dashboardTPSRanges(dates);
+      for (const [rangeIndex,range] of ranges.entries()) {
+        cursor=null;
+        do {
+        const body = { ...range, ...(cursor ? { cursor, policyVersion: policy } : {}) };
+        const send = async (force: boolean) => {
+          const token = await user.getIdToken(force);
+          if (signal.aborted || auth.currentUser?.uid !== uid) throw new Error("Account changed.");
+          return fetch("/api/qbo/invoices/tps-reports", {
+            method: "POST", cache: "no-store", signal,
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify(body),
+          });
+        };
+        let response = await send(false);
+        if (response.status === 401) response = await send(true);
+        const data = await response.json().catch(() => null) as (ReportPage & {error?: string}) | null;
+        if (!response.ok || !data?.ok || !Array.isArray(data.rows)) {
+          throw new Error(`${data?.error || "Unable to load TPS"} (HTTP ${response.status}).`);
+        }
+        if (pages > 0 && (data.policyVersion !== policy || data.approved !== approved)) {
+          throw new Error("TPS policy changed during loading. Refresh the card.");
+        }
+        if (data.next && (!Number.isFinite(data.scanned) || data.scanned <= 0 || (cursor?.date === data.next.date && cursor?.id === data.next.id))) {
+          throw new Error("TPS report pagination did not advance. Refresh the card.");
+        }
+        rows.push(...data.rows); policy = data.policyVersion; approved = data.approved;
+        asOf = data.asOf; cursor = data.next;
+        pages++;
+        if(signal.aborted||auth.currentUser?.uid!==uid)return;
+        // Publish the recent KPI when its range is complete; older records cannot alter it.
+        setState({rows:[...rows],policy,approved,recentComplete:rangeIndex>0||!cursor,complete:rangeIndex===ranges.length-1&&!cursor,...dates,asOf});
+        } while(cursor);
+      }
+    }
+    void load().catch((err: unknown) => {
+      if (!signal.aborted) { const msg=err instanceof Error?err.message:"Unable to load TPS."; setError(msg); if(/policy changed|account changed|HTTP 40[13]/i.test(msg))setState(null); }
+    }).finally(() => { if (!signal.aborted) setBusy(false); });
+    return () => controller.abort();
+  }, [uid, reload]);
+
+  const summary = useMemo(() => state ? summarizeDashboardTPS(state.rows, state.policy, state) : null, [state]);
+  const queue = summary?.queue ?? [];
+  const visible = showAll ? queue : queue.slice(0, 5);
+  const formatInvoiced = (value: string) => {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric' }).format(date) : 'Unknown date';
+  };
+  return (
+    <SectionCard title="TPS — Performance & Review"
+      subtitle="Service performance and outstanding reviews · Management only"
+      icon={<AssignmentTurnedInRoundedIcon />}
+      count={queue.length} accent={queue.length ? "warning" : "neutral"}>
+      <Stack spacing={1.5}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+          <Typography variant="caption" color="text.secondary">Rolling 30 days (Central Time)</Typography>
+          <Button size="small" variant="text" startIcon={<AutorenewRoundedIcon />} disabled={busy} onClick={() => setReload(n => n + 1)}>Refresh</Button>
+        </Stack>
+        {busy ? <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2" color="text.secondary">Loading TPS records…</Typography></Stack> : null}
+        {error ? <Alert severity="error" variant="outlined">{error}</Alert> : null}
+        {state && summary ? <>
+          {!state.approved ? <Alert severity="warning" variant="outlined">Approve the current scoring policy in <Link href="/admin/tps-settings">TPS Settings</Link>.</Alert> : null}
+          {!state.complete ? <Alert severity="warning" variant="outlined">Review queue is not fully loaded. Counts are partial until all pages are loaded. If loading failed, refresh to retry.</Alert> : null}
+          <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1 }}>
+            <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1.2, p: 1.5 }}>
+              <Typography variant="caption" color="text.secondary">30-day average TPS</Typography>
+              <Typography variant="h4" fontWeight={800}>{state.recentComplete && state.approved && summary.average !== null ? summary.average.toFixed(1) : '—'}<Typography component="span" variant="body2" color="text.secondary"> / 100</Typography></Typography>
+              <Typography variant="caption" color="text.secondary">{summary.scored} current saved scores</Typography>
+              <Typography variant="body2" sx={{mt:1}}>7-day average: <strong>{state.recentComplete&&state.approved&&summary.seven.average!==null?summary.seven.average.toFixed(1):'—'}</strong></Typography>
+              <Typography variant="caption" color="text.secondary">{summary.seven.scored} of {summary.seven.eligible} scored</Typography>
+            </Box>
+            <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1.2, p: 1.5 }}>
+              <Typography variant="caption" color="text.secondary">Needs TPS review</Typography>
+              <Typography variant="h4" fontWeight={800} color={queue.length ? 'warning.main' : 'text.primary'}>{state.complete ? '' : '≥'}{queue.length}</Typography>
+              <Typography variant="caption" color="text.secondary">Invoiced tickets</Typography>
+            </Box>
+          </Box>
+          <Typography variant="caption" color="text.secondary">{state.from} – {state.to} · {summary.scored} of {summary.eligible} non-excluded tickets have a current saved score · {summary.excluded} excluded</Typography>
+          {summary.eligible > 0 ? <Box sx={{ height: 7, borderRadius: 4, bgcolor: 'action.selected', overflow: 'hidden' }}><Box sx={{ width: `${100 * summary.scored / summary.eligible}%`, height: '100%', bgcolor: 'success.main' }} /></Box> : null}
+          <Divider />
+          <Typography variant="subtitle2" fontWeight={800}>Outstanding TPS reviews — oldest first</Typography>
+          {!queue.length ? <Alert severity={state.complete ? 'success' : 'info'} variant="outlined">{state.complete ? 'No outstanding tickets need TPS review.' : 'No review items in the loaded records.'}</Alert> : <Stack divider={<Divider flexItem />}>
+            {visible.map(row => <Stack key={row.ticketId} direction={{ xs: 'column', sm: 'row' }} spacing={1} alignItems={{ xs: 'flex-start', sm: 'center' }} justifyContent="space-between" sx={{ py: 1 }}>
+              <Box sx={{ minWidth: 0, flex: 1 }}>
+                <Typography variant="subtitle2" fontWeight={800} sx={{ overflowWrap: 'anywhere' }}>{row.ticketCode} — {row.issue || 'Service ticket'}</Typography>
+                <Typography variant="caption" display="block" color="text.secondary">{row.primaryLeads.map(lead => lead.name).join(', ') || 'Lead unknown'} · {formatInvoiced(row.firstInvoicedAt)}</Typography>
+                <Typography variant="caption" display="block" color="warning.main">{dashboardTPSReason(row)}</Typography>
+                {(row.error || row.result?.blockers?.[0]) ? <Typography variant="caption" display="block" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{row.error || row.result?.blockers?.[0]}</Typography> : null}
+              </Box>
+              <Button component={Link} href={`/service-tickets/${encodeURIComponent(row.ticketId)}`} variant="outlined" size="small" endIcon={<ArrowForwardRoundedIcon />} sx={{ borderRadius: 999, flexShrink: 0 }}>Review TPS</Button>
+            </Stack>)}
+          </Stack>}
+          {queue.length > 5 ? <Button size="small" onClick={() => setShowAll(v => !v)}>{showAll ? 'Show oldest 5' : `Show all ${queue.length} review items`}</Button> : null}
+          <Typography variant="caption" color="text.secondary">Review queue starts {TPS_REVIEW_START}; older unresolved tickets remain until scored. Only tickets with a recorded first invoice date are included. QBO edits require a billing refresh.</Typography>
+        </> : null}
+        <Button component={Link} href="/admin/tps-reports" variant="text" endIcon={<ArrowForwardRoundedIcon />} sx={{ alignSelf: 'flex-start' }}>View Full TPS Reports</Button>
+      </Stack>
+    </SectionCard>
+  );
+}
+
+type DashboardSectionId = "tps" | "staff" | "review" | "material" | "follow" | "service_parts" | "field" | "glance" | "projects";
 type DashboardZone = "left" | "right" | "wide";
 type DashboardLayout = Record<DashboardZone, DashboardSectionId[]>;
 
 const DEFAULT_DASHBOARD_LAYOUT: DashboardLayout = {
   left: ["staff", "review", "material", "follow", "service_parts"],
-  right: ["field", "glance"],
+  right: ["tps", "field", "glance"],
   wide: ["projects"],
 };
-const ALL_DASHBOARD_SECTIONS: DashboardSectionId[] = ["staff", "review", "material", "follow", "service_parts", "field", "glance", "projects"];
+const ALL_DASHBOARD_SECTIONS: DashboardSectionId[] = ["tps", "staff", "review", "material", "follow", "service_parts", "field", "glance", "projects"];
 const SECTION_NAMES: Record<DashboardSectionId, string> = {
   staff: "My Staff Hours", review: "Needs Review", material: "Pending Material Orders",
   follow: "Follow-Up Needed", service_parts: "Service Parts Follow-Ups", field: "Live Field Work", glance: "Today at a Glance",
-  projects: "Projects Attention Center",
+  projects: "Projects Attention Center", tps: "TPS — Performance & Review",
 };
 
 function normalizeDashboardLayout(value: unknown): DashboardLayout {
@@ -3166,6 +3294,7 @@ function relocateDashboardSection(layout: DashboardLayout, id: DashboardSectionI
 export default function DashboardPage() {
   const theme = useTheme();
   const { appUser } = useAuthContext();
+  const canViewTPS = Boolean(appUser?.uid && (appUser.role === "admin" || appUser.role === "manager"));
 
   const [reviewTickets, setReviewTickets] = useState<DashboardTicketItem[]>([]);
   const [followUpTickets, setFollowUpTickets] = useState<DashboardTicketItem[]>(
@@ -4260,6 +4389,7 @@ export default function DashboardPage() {
 
 
   const sectionVisible: Record<DashboardSectionId, boolean> = {
+    tps: canViewTPS,
     staff: myStaffCoverage.length > 0 || staffCoverageLoading || Boolean(staffCoverageLoadError) || appUser?.role === "dispatcher" || appUser?.role === "billing",
     review: reviewTickets.length > 0,
     material: pendingMaterialOrders.length > 0,
@@ -4272,6 +4402,7 @@ export default function DashboardPage() {
 
   function renderDashboardSection(id: DashboardSectionId): React.ReactNode {
     switch (id) {
+      case "tps": return canViewTPS && appUser?.uid ? <DashboardTPSSection key={appUser.uid} uid={appUser.uid} /> : null;
       case "staff": return (<>
 {myStaffCoverage.length > 0 || staffCoverageLoading || staffCoverageLoadError || (appUser?.role === "dispatcher" || appUser?.role === "billing") ? (
                   <MyStaffHoursSection
@@ -4628,6 +4759,7 @@ export default function DashboardPage() {
           {zone === "left" ? "LEFT COLUMN" : zone === "right" ? "RIGHT COLUMN" : "FULL WIDTH"} — drop a section here
         </Typography> : null}
         {layout[zone].map((id) => {
+          if (id === "tps" && !canViewTPS) return null;
           if (!customizing && !sectionVisible[id]) return null;
           const index = layout[zone].indexOf(id);
           return (

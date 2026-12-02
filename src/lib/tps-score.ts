@@ -1,5 +1,7 @@
 /** Phase 3A: pure, versioned TPS engine. No database, browser or Firebase dependencies. */
-export const TPS_ENGINE_VERSION = '6.2' as const;
+export const TPS_ENGINE_VERSION = '6.3' as const;
+export const MATERIAL_TARGET_MARKUP = 0.30;
+export const MATERIAL_MIN_MARKUP = 0.10;
 export const TPS_WEIGHTS = { time: 25, labor: 30, materials: 25, quality: 20 } as const;
 export type TPSComponent = keyof typeof TPS_WEIGHTS;
 export type TPSStatus = 'scored' | 'provisional' | 'pending' | 'excluded';
@@ -24,6 +26,7 @@ export type TPSInput = {
   netBilledLaborHours: number | null;
   netBilledLaborRevenue: number | null;
   expectedMaterialSell: number | null;
+  companyMaterialCost: number | null;
   billedMaterialRevenue: number | null;
   /** Explicitly confirmed no-materials job (not inferred from missing rows). */
   noMaterialsConfirmed: boolean;
@@ -41,7 +44,7 @@ export type TPSResult = {
   evaluatedMax: number;
   parts: TPSPart[];
   blockers: string[];
-  metrics: { timeEfficiency: number | null; laborRealization: number | null; materialRecovery: number | null; revenuePerCrewHour: number | null; confirmedCallbacks: number | null; unresolvedCallbacks: number | null; reworkHours: number | null; reworkRatio: number | null; qualityPenalty: number | null };
+  metrics: { timeEfficiency: number | null; laborRealization: number | null; materialRecovery: number | null; materialMarkup: number | null; materialGrossProfit: number | null; revenuePerCrewHour: number | null; confirmedCallbacks: number | null; unresolvedCallbacks: number | null; reworkHours: number | null; reworkRatio: number | null; qualityPenalty: number | null };
 };
 const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const nonnegative = (x: unknown): x is number => finite(x) && x >= 0;
@@ -54,7 +57,7 @@ const decisions = new Set(['original_work','product_defect','unrelated','unsure'
 export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
   const parts: TPSPart[] = [];
   const blockers: string[] = [];
-  const metrics: TPSResult['metrics'] = { timeEfficiency: null, laborRealization: null, materialRecovery: null, revenuePerCrewHour: null, confirmedCallbacks: null, unresolvedCallbacks: null, reworkHours: null, reworkRatio: null, qualityPenalty: null };
+  const metrics: TPSResult['metrics'] = { timeEfficiency: null, laborRealization: null, materialRecovery: null, materialMarkup: null, materialGrossProfit: null, revenuePerCrewHour: null, confirmedCallbacks: null, unresolvedCallbacks: null, reworkHours: null, reworkRatio: null, qualityPenalty: null };
   const add = (key: TPSComponent, points: number | null, reason: string, block = points === null) => {
     parts.push({ key, max: TPS_WEIGHTS[key], points, reason });
     if (block) blockers.push(reason);
@@ -90,14 +93,18 @@ export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
       metrics.laborRealization = ratio(input.netBilledLaborHours, primary);
       add('labor',metrics.laborRealization === null ? null : pointsFor(metrics.laborRealization,30),'Net billed labor hours divided by actual primary hours, capped at 30. Credits reduce net hours.');
     }
-    if (!nonnegative(input.expectedMaterialSell) || !finite(input.billedMaterialRevenue)) add('materials',null,'Verified expected material sell or billed material revenue is missing.');
-    else if (input.expectedMaterialSell === 0) {
-      if (input.noMaterialsConfirmed && input.billedMaterialRevenue === 0) add('materials',25,'Confirmed no-materials job: no material revenue to recover.');
-      else add('materials',null,'Zero material expectation requires verified no-materials closeout evidence or review.');
-    } else if (input.noMaterialsConfirmed) add('materials',null,'Confirmed no-materials flag conflicts with a positive material expectation.');
+    const cost=input.companyMaterialCost, billed=input.billedMaterialRevenue;
+    if (!nonnegative(cost) || !finite(billed)) add('materials',null,'Company material cost or verified billed material revenue is missing.');
     else {
-      metrics.materialRecovery = ratio(input.billedMaterialRevenue,input.expectedMaterialSell);
-      add('materials',metrics.materialRecovery === null ? null : pointsFor(metrics.materialRecovery,25),'Billed material revenue divided by expected material sell, capped at 25.');
+      metrics.materialGrossProfit=round(billed-cost);
+      if(cost===0) {
+        if(billed===0) add('materials',25,'Explicit zero company cost and zero billed materials.');
+        else add('materials',null,'Zero company cost with nonzero billed materials requires cost review.');
+      } else {
+        metrics.materialMarkup=ratio(billed-cost,cost);
+        metrics.materialRecovery=ratio(billed,cost*(1+MATERIAL_TARGET_MARKUP));
+        add('materials',metrics.materialRecovery===null?null:pointsFor(metrics.materialRecovery,25),'Actual billed material revenue divided by company cost plus 30% target markup, capped at 25.');
+      }
     }
     // Informational only: helper participation and revenue per employee-hour do not award points.
     if (positive(crew) && consistentHours && finite(input.revenueExcludingTax)) metrics.revenuePerCrewHour = ratio(input.revenueExcludingTax,crew);
