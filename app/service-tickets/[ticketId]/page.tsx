@@ -2579,8 +2579,13 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     appUser?.role === "dispatcher" ||
     appUser?.role === "manager";
 
+  // Office users can operate service trips without being assigned to the crew.
+  // This is intentionally separate from admin-only payroll/TPS/account access.
+  const canControlServiceCrew =
+    appUser?.role === "admin" || appUser?.role === "dispatcher";
+
   const canWorkTrip =
-    appUser?.role === "admin" ||
+    canControlServiceCrew ||
     appUser?.role === "manager" ||
     appUser?.role === "technician" ||
     appUser?.role === "helper" ||
@@ -4134,7 +4139,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
 
   function canCurrentUserActOnTrip(trip: TripDoc) {
     if (!myUid) return false;
-    if (appUser?.role === "admin") return true;
+    if (canControlServiceCrew) return true;
 
     return (
       isUidOnTripCrew(myUid, trip.crew || null) ||
@@ -4295,8 +4300,12 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     uid: string;
     name: string;
     participationRole: TripParticipationRole;
-  }) {
-    if (!crewManagerTrip) return;
+  }, transferTo?: { uid: string; name: string }) {
+    if (!crewManagerTrip || crewManagerSaving || !canManageActiveCrew(crewManagerTrip)) return;
+    if (transferTo) {
+      if (!canDispatch || !myUid) return;
+      if (!window.confirm(`Transfer the lead to ${transferTo.name} and release ${member.name} now? The remaining crew stays on this trip. Confirm required plumbing supervision is arranged.`)) return;
+    }
     setCrewManagerSaving(true);
     setCrewManagerError("");
     setCrewManagerSuccess("");
@@ -4305,6 +4314,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
         db,
         tripId: crewManagerTrip.id,
         workerUid: member.uid,
+        ...(transferTo ? { transferLeadToUid: transferTo.uid } : {}),
         actorUid: myUid || null,
         actorName: appUser?.displayName || null,
         actorRole: appUser?.role || null,
@@ -4317,15 +4327,15 @@ export default function ServiceTicketDetailPage({ params }: Props) {
                 crew: result.crew as TripCrew,
                 crewConfirmed: result.crewConfirmed as TripCrew,
                 workerTimers: result.workerTimers,
-                timerState: normalizeTripTimerState({
-                  ...trip,
-                  workerTimers: result.workerTimers,
-                }),
+                timerState: result.timerState,
+                updatedAt: result.stamp,
               }
             : trip,
         ),
       );
-      setCrewManagerSuccess(`${member.name}'s trip time stopped now.`);
+      setCrewManagerSuccess(transferTo
+        ? `${transferTo.name} is now the primary technician. ${member.name}'s time stopped; the remaining crew keeps its current timer state.`
+        : `${member.name}'s trip time stopped now.`);
     } catch (error) {
       setCrewManagerError(
         error instanceof Error ? error.message : "Failed to remove crew member.",
@@ -4604,6 +4614,9 @@ export default function ServiceTicketDetailPage({ params }: Props) {
 
   const mobileCompleteDisabled =
     !mobileFinishTrip ||
+    !canWorkTrip ||
+    !canCurrentUserActOnTrip(mobileFinishTrip) ||
+    !canFinishTrip(mobileFinishTrip.status, mobileFinishTrip.timerState) ||
     mobileFinishMode === "none" ||
     mobileWorkPerformedMissing ||
     Boolean(mobileFinishTrip && getMaterialsCloseoutError(mobileFinishTrip)) ||
@@ -6735,7 +6748,7 @@ async function handleStartTrip(trip: TripDoc) {
   async function handlePauseTrip(trip: TripDoc) {
     if (!canWorkTrip || !myUid) return;
 
-    const controlsWholeCrew = appUser?.role === "admin";
+    const controlsWholeCrew = canControlServiceCrew;
 
     if (!controlsWholeCrew && !canCurrentUserActOnTrip(trip)) {
       setTripErr(trip.id, "You are not assigned to this trip.");
@@ -6813,7 +6826,7 @@ async function handleStartTrip(trip: TripDoc) {
   async function handleResumeTrip(trip: TripDoc) {
     if (!canWorkTrip || !myUid) return;
 
-    const controlsWholeCrew = appUser?.role === "admin";
+    const controlsWholeCrew = canControlServiceCrew;
 
     if (!controlsWholeCrew && !canCurrentUserActOnTrip(trip)) {
       setTripErr(trip.id, "You are not assigned to this trip.");
@@ -7022,6 +7035,9 @@ async function handleStartTrip(trip: TripDoc) {
       const latestSnap = await getDoc(doc(db, "trips", trip.id));
       if (!latestSnap.exists()) throw new Error("Trip no longer exists.");
       const latestTrip = mapTripLikeFromDoc(latestSnap);
+      if (!canDispatch && !canCurrentUserActOnTrip(latestTrip)) {
+        throw new Error("You are no longer assigned to this trip. Refresh the page.");
+      }
       // Do not reject a stale page snapshot here: the authoritative materials
       // validation happens in the transaction against the latest trip record.
       if (!canFinishTrip(latestTrip.status, latestTrip.timerState)) {
@@ -7205,6 +7221,21 @@ async function handleStartTrip(trip: TripDoc) {
         const liveTripSnap = await tx.get(tripRef);
         if (!liveTripSnap.exists()) throw new Error("Trip no longer exists.");
         const liveTrip = liveTripSnap.data() as TripDoc;
+        const crewSignature = (value?: TripCrew | null) => JSON.stringify([
+          value?.primaryTechUid || null, value?.secondaryTechUid || null,
+          value?.helperUid || null, value?.secondaryHelperUid || null,
+        ]);
+        const timerSignature = (timers?: WorkerTimersByUid | null) => JSON.stringify(
+          Object.entries(timers || {}).sort(([a], [b]) => a.localeCompare(b)).map(([uid, timer]) => [
+            uid, timer.status, timer.startedAt, timer.endedAt || null, timer.updatedAt,
+            timer.leftAt || null, timer.transferredLeadToUid || null,
+          ]),
+        );
+        if (crewSignature(liveTrip.crew) !== crewSignature(latestTrip.crew) ||
+            crewSignature(liveTrip.crewConfirmed) !== crewSignature(latestTrip.crewConfirmed) ||
+            timerSignature(liveTrip.workerTimers) !== timerSignature(latestTrip.workerTimers)) {
+          throw new Error("Crew or timers changed during closeout. Refresh and review payroll before completing.");
+        }
         if (!canFinishTrip(liveTrip.status, liveTrip.timerState)) {
           throw new Error("Trip has already been completed or changed. Refresh the page.");
         }
@@ -10509,7 +10540,7 @@ async function handleStartTrip(trip: TripDoc) {
                     {trips.map((trip) => {
                       const canAct = canCurrentUserActOnTrip(trip);
                       const savingThis = Boolean(tripActionSaving[trip.id]);
-                      const controlsWholeCrew = appUser?.role === "admin";
+                      const controlsWholeCrew = canControlServiceCrew;
                       const timerState = controlsWholeCrew
                         ? normalizeTripTimerState(trip)
                         : getWorkerTimerStatus(trip, myUid);
@@ -10547,7 +10578,13 @@ async function handleStartTrip(trip: TripDoc) {
                           ? Date.parse(trip.actualStartAt)
                           : Number.NaN;
 
-                      const grossMinutes =
+                      const hasCrewLeadTransfer = Object.values(trip.workerTimers || {}).some(timer => Boolean(timer.transferredLeadToUid));
+                      const transferredNetMinutes = hasCrewLeadTransfer ? getTripActiveMinutesAt(trip, liveNowMs) : null;
+                      const tripStartMs = Date.parse(trip.actualStartAt || "");
+                      const transferGrossMinutes = Number.isFinite(tripStartMs) && Number.isFinite(legacyEndMs)
+                        ? Math.max(0, Math.round((legacyEndMs - tripStartMs) / 60000)) : null;
+                      const grossMinutes = hasCrewLeadTransfer && transferGrossMinutes !== null
+                        ? transferGrossMinutes :
                         Number.isFinite(workerTimerStartMs) &&
                         Number.isFinite(workerTimerEndMs) &&
                         workerTimerEndMs >= workerTimerStartMs
@@ -10559,7 +10596,9 @@ async function handleStartTrip(trip: TripDoc) {
                             )
                           : Math.max(0, Number(trip.actualMinutes || 0));
 
-                      const pausedMinutes = workerTimer
+                      const pausedMinutes = transferredNetMinutes !== null
+                        ? Math.max(0, grossMinutes - transferredNetMinutes)
+                        : workerTimer
                         ? sumWorkerPausedMinutes(
                             workerTimer.pauseBlocks,
                             workerTimerEndMs,
@@ -10579,8 +10618,9 @@ async function handleStartTrip(trip: TripDoc) {
                           )
                         : 0;
 
-                      const billableMinutes =
-                        computedWorkerMinutes !== null
+                      const billableMinutes = transferredNetMinutes !== null
+                        ? transferredNetMinutes
+                        : computedWorkerMinutes !== null
                           ? Number(computedWorkerMinutes)
                           : Math.max(
                               0,
@@ -10851,18 +10891,23 @@ async function handleStartTrip(trip: TripDoc) {
                                   </Button>
                                 ) : null}
 
-                                {!isMobile &&
+                                {(!isMobile || canControlServiceCrew) &&
                                 normalizeTripStatus(trip.status) ===
                                   "in_progress" ? (
                                   <>
                                     <Button
                                       variant="outlined"
-                                      onClick={() =>
-                                        setFinishModeByTrip((prev) => ({
-                                          ...prev,
-                                          [trip.id]: "follow_up",
-                                        }))
-                                      }
+                                      onClick={() => {
+                                        if (isMobile) {
+                                          setMobileFinishTripId(trip.id);
+                                          setMobileFinishMode("follow_up");
+                                        } else {
+                                          setFinishModeByTrip((prev) => ({
+                                            ...prev,
+                                            [trip.id]: "follow_up",
+                                          }));
+                                        }
+                                      }}
                                       disabled={
                                         !canAct ||
                                         savingThis ||
@@ -10878,12 +10923,17 @@ async function handleStartTrip(trip: TripDoc) {
 
                                     <Button
                                       variant="outlined"
-                                      onClick={() =>
-                                        setFinishModeByTrip((prev) => ({
-                                          ...prev,
-                                          [trip.id]: "resolved",
-                                        }))
-                                      }
+                                      onClick={() => {
+                                        if (isMobile) {
+                                          setMobileFinishTripId(trip.id);
+                                          setMobileFinishMode("resolved");
+                                        } else {
+                                          setFinishModeByTrip((prev) => ({
+                                            ...prev,
+                                            [trip.id]: "resolved",
+                                          }));
+                                        }
+                                      }}
                                       disabled={
                                         !canAct ||
                                         savingThis ||
@@ -10914,7 +10964,7 @@ async function handleStartTrip(trip: TripDoc) {
                                 ) : null}
                               </Stack>
 
-                              {isMobile &&
+                              {isMobile && !canControlServiceCrew &&
                               normalizeTripStatus(trip.status) ===
                                 "in_progress" ? (
                                 <Alert severity="info" variant="outlined">
@@ -12571,6 +12621,7 @@ async function handleStartTrip(trip: TripDoc) {
                             </Typography>
                           </Box>
 
+                          {/* DCFLOW_TRANSFER_CREW_LEAD_V1 */}
                           {!member.primary ? (
                             <Button
                               type="button"
@@ -12583,6 +12634,21 @@ async function handleStartTrip(trip: TripDoc) {
                             >
                               Remove
                             </Button>
+                          ) : canDispatch ? (
+                            crewManagerCurrentMembers
+                              .filter((candidate) => !candidate.primary && candidate.participationRole === "technician")
+                              .map((candidate) => (
+                                <Button
+                                  key={candidate.uid}
+                                  type="button"
+                                  size="small"
+                                  variant="outlined"
+                                  disabled={crewManagerSaving}
+                                  onClick={() => handleRemoveCrewFromTicket(member, candidate)}
+                                >
+                                  Transfer Lead
+                                </Button>
+                              ))
                           ) : null}
                         </Stack>
                       ))}

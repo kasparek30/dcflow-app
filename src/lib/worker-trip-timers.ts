@@ -57,6 +57,7 @@ export type WorkerTripTimer = {
   removedByUid?: string | null;
   removedByName?: string | null;
   removedByRole?: string | null;
+  transferredLeadToUid?: string | null;
   participationWindows?: ParticipationWindow[];
   timeAdjustmentHistory?: WorkerTimeAdjustmentHistoryEntry[];
 };
@@ -80,6 +81,8 @@ export type TripTimerCrew = {
 
 export type CrewChangeHistoryEntry = {
   action: "added" | "removed";
+  transferredLeadToUid?: string | null;
+  transferredLeadToName?: string | null;
   workerUid: string;
   workerName: string;
   participationRole: TripParticipationRole;
@@ -313,7 +316,54 @@ export function getWorkerTimerMinutesAt(trip: TripTimerLike, workerUid: string, 
   return getNetElapsedMinutes(startMs, endMs, timer.pauseBlocks);
 }
 
+// A handoff may span two overlapping technician participation windows.
+// Count the union of their net active intervals, not individual payroll hours.
+function getTransferredTripMinutes(trip: TripTimerLike, timers: WorkerTimersByUid, referenceMs: number) {
+  const intervals: Array<[number, number]> = [];
+  for (const [uid, timer] of Object.entries(timers)) {
+    const role = timer.participationRole || timerRoleFromCrew(trip.crewConfirmed || trip.crew, uid);
+    if (role === "helper") continue;
+    const windows = timer.participationWindows?.length
+      ? timer.participationWindows
+      : [{ joinedAt: timer.startedAt, leftAt: timer.endedAt || timer.leftAt || null,
+           participationRole: role }];
+    for (const window of windows) {
+      if (window.participationRole === "helper") continue;
+      const start = parseIsoMs(window.joinedAt);
+      const end = Math.min(referenceMs, window.leftAt ? parseIsoMs(window.leftAt) : referenceMs);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      let segments: Array<[number, number]> = [[start, end]];
+      for (const pause of timer.pauseBlocks || []) {
+        const pStart = parseIsoMs(pause.startAt);
+        const pEnd = pause.endAt ? parseIsoMs(pause.endAt) : referenceMs;
+        if (!Number.isFinite(pStart) || !Number.isFinite(pEnd) || pEnd <= pStart) continue;
+        const next: Array<[number, number]> = [];
+        for (const [a,b] of segments) {
+          if (pStart >= b || pEnd <= a) next.push([a,b]);
+          else {
+            if (a < pStart) next.push([a,pStart]);
+            if (pEnd < b) next.push([pEnd,b]);
+          }
+        }
+        segments = next;
+      }
+      intervals.push(...segments);
+    }
+  }
+  intervals.sort((a,b) => a[0]-b[0]);
+  let total = 0, lastEnd = -Infinity;
+  for (const [start,end] of intervals) {
+    total += Math.max(0, end - Math.max(start,lastEnd));
+    lastEnd = Math.max(lastEnd,end);
+  }
+  return Math.round(total / 60000);
+}
+
 export function getTripActiveMinutesAt(trip: TripTimerLike, referenceMs: number) {
+  const existingTimers = trip.workerTimers || {};
+  if (Object.values(existingTimers).some(timer => timer.transferredLeadToUid)) {
+    return getTransferredTripMinutes(trip, existingTimers, referenceMs);
+  }
   const explicitTimerUids = trip.workerTimers && typeof trip.workerTimers === "object"
     ? Object.keys(trip.workerTimers) : [];
   const workerUids = explicitTimerUids.length > 0 ? explicitTimerUids : getTripCrewUids(trip);
@@ -718,6 +768,7 @@ export async function addWorkerToActiveTrip(args: {
       removedByUid: null,
       removedByName: null,
       removedByRole: null,
+      ...(previousTimer?.transferredLeadToUid ? { transferredLeadToUid: previousTimer.transferredLeadToUid } : {}),
       participationWindows,
     };
 
@@ -861,10 +912,37 @@ export function applyWorkerParticipationAdjustment(args: {
   return timers;
 }
 
+// DCFLOW_TRANSFER_CREW_LEAD_V1: preserve the existing helper slots and the incoming tech's role.
+function transferLeadAndRelease(
+  crew: TripTimerCrew | null | undefined,
+  oldLeadUid: string,
+  newLeadUid: string,
+): TripTimerCrew {
+  if (!crew || !oldLeadUid || !newLeadUid || oldLeadUid === newLeadUid ||
+      safeTrim(crew.primaryTechUid) !== oldLeadUid ||
+      safeTrim(crew.secondaryTechUid) !== newLeadUid) {
+    throw new Error("Crew assignments changed. Refresh and select the current additional technician.");
+  }
+  const helpers = [safeTrim(crew.helperUid), safeTrim(crew.secondaryHelperUid)];
+  if (helpers.includes(oldLeadUid) || helpers.includes(newLeadUid)) {
+    throw new Error("Crew assignments contain a duplicate employee. Correct the assignments first.");
+  }
+  return {
+    ...crew,
+    primaryTechUid: newLeadUid,
+    primaryTechName: safeTrim(crew.secondaryTechName) || newLeadUid,
+    primaryTechRole: crew.secondaryTechRole || "technician",
+    secondaryTechUid: null,
+    secondaryTechName: null,
+    secondaryTechRole: null,
+  };
+}
+
 export async function removeWorkerFromActiveTrip(args: {
   db: Firestore;
   tripId: string;
   workerUid: string;
+  transferLeadToUid?: string | null;
   actorUid?: string | null;
   actorName?: string | null;
   actorRole?: string | null;
@@ -874,6 +952,10 @@ export async function removeWorkerFromActiveTrip(args: {
   const actorUid = safeTrim(args.actorUid) || null;
   const actorName = safeTrim(args.actorName) || null;
   const actorRole = safeTrim(args.actorRole) || null;
+  const transferLeadToUid = safeTrim(args.transferLeadToUid);
+  if (transferLeadToUid && (!actorUid || !["admin", "manager", "dispatcher"].includes(actorRole || ""))) {
+    throw new Error("Only dispatch or management can transfer the crew lead.");
+  }
   if (!tripId) throw new Error("Missing trip id.");
   if (!workerUid) throw new Error("Missing employee id.");
 
@@ -884,20 +966,36 @@ export async function removeWorkerFromActiveTrip(args: {
     const snap = await tx.get(tripRef);
     if (!snap.exists()) throw new Error("Trip not found.");
     const trip = mapTrip(tripId, snap.data());
-    if (normalizeStatus(trip.status) !== "in_progress") {
+    if (trip.active === false || normalizeStatus(trip.status) !== "in_progress") {
       throw new Error("Crew can only be removed while the trip is in progress.");
     }
 
+    // Read linked ticket before writes; only synchronize the active ticket's
+    // assignment when it still represents this crew, not a different visit.
+    const ticketId = transferLeadToUid ? safeTrim(trip.link?.serviceTicketId) : "";
+    const ticketRef = ticketId ? doc(args.db, "serviceTickets", ticketId) : null;
+    const ticketSnap = ticketRef ? await tx.get(ticketRef) : null;
+    const ticketData = ticketSnap?.exists() ? ticketSnap.data() : null;
+    if (ticketData && ["invoiced", "cancelled"].includes(normalizeStatus(ticketData.status))) {
+      throw new Error("This service ticket is locked or cancelled.");
+    }
     const participationRole = timerRoleFromCrew(trip.crew, workerUid);
     const workerName = timerNameFromCrew(trip.crew, workerUid);
-    const nextCrew = removeWorkerFromCrewSlots(trip.crew, workerUid);
-    const nextConfirmedCrew = removeWorkerFromCrewSlots(
-      trip.crewConfirmed || trip.crew,
-      workerUid,
-      true,
-    );
+    // DCFLOW_TRANSFER_CREW_LEAD_V1: change both crew maps in the same transaction as the departure.
+    const nextCrew = transferLeadToUid
+      ? transferLeadAndRelease(trip.crew, workerUid, transferLeadToUid)
+      : removeWorkerFromCrewSlots(trip.crew, workerUid);
+    const nextConfirmedCrew = transferLeadToUid
+      ? transferLeadAndRelease(trip.crewConfirmed || trip.crew, workerUid, transferLeadToUid)
+      : removeWorkerFromCrewSlots(trip.crewConfirmed || trip.crew, workerUid, true);
 
     const timers = materializeWorkerTimers(trip, stamp);
+    if (transferLeadToUid) {
+      const incoming = timers[transferLeadToUid];
+      if (!incoming || !["running", "paused"].includes(incoming.status) || incoming.participationRole === "helper") {
+        throw new Error("The replacement technician must have an active technician timer.");
+      }
+    }
     const current = timers[workerUid];
     if (!current) throw new Error("No active timer was found for this employee.");
     if (current.status === "complete") {
@@ -941,6 +1039,7 @@ export async function removeWorkerFromActiveTrip(args: {
       removedByUid: actorUid,
       removedByName: actorName,
       removedByRole: actorRole,
+      ...(transferLeadToUid ? { transferredLeadToUid: transferLeadToUid } : {}),
       participationWindows,
     };
 
@@ -949,6 +1048,7 @@ export async function removeWorkerFromActiveTrip(args: {
       : [];
     history.push({
       action: "removed",
+      ...(transferLeadToUid ? { transferredLeadToUid: transferLeadToUid, transferredLeadToName: nextCrew.primaryTechName || transferLeadToUid } : {}),
       workerUid,
       workerName,
       participationRole,
@@ -958,17 +1058,42 @@ export async function removeWorkerFromActiveTrip(args: {
       actorRole,
     });
 
+    const timerState = deriveTripTimerState(timers);
+    if (transferLeadToUid && timerState !== normalizeTimerState(trip.timerState, trip.status)) {
+      throw new Error("The remaining crew timer state differs from the trip. Refresh and resolve the timer state before transferring.");
+    }
     tx.update(tripRef, {
       crew: nextCrew,
       crewConfirmed: nextConfirmedCrew,
       workerTimers: timers,
-      timerState: deriveTripTimerState(timers),
+      timerState,
       crewChangeHistory: history,
       updatedAt: stamp,
       updatedByUid: actorUid,
     });
 
-    return { stamp, crew: nextCrew, crewConfirmed: nextConfirmedCrew, workerTimers: timers };
+    if (transferLeadToUid && ticketRef && ticketData &&
+        safeTrim(ticketData.activeTripId) === tripId &&
+        safeTrim(ticketData.primaryTechnicianId || ticketData.assignedTechnicianId) === workerUid &&
+        (!safeTrim(ticketData.scheduledTripId) || safeTrim(ticketData.scheduledTripId) === tripId)) {
+      const helperIds = [nextCrew.helperUid, nextCrew.secondaryHelperUid].filter(Boolean);
+      const helperNames = [nextCrew.helperName, nextCrew.secondaryHelperName].filter(Boolean);
+      tx.update(ticketRef, {
+        assignedTechnicianId: transferLeadToUid,
+        assignedTechnicianName: nextCrew.primaryTechName || transferLeadToUid,
+        primaryTechnicianId: transferLeadToUid,
+        secondaryTechnicianId: null,
+        secondaryTechnicianName: null,
+        helperIds: helperIds.length ? helperIds : null,
+        helperNames: helperNames.length ? helperNames : null,
+        assignedTechnicianIds: getCrewUids(nextCrew),
+        updatedAt: stamp,
+        updatedByUid: actorUid,
+        updatedByName: actorName,
+        updatedByRole: actorRole,
+      });
+    }
+    return { stamp, crew: nextCrew, crewConfirmed: nextConfirmedCrew, workerTimers: timers, timerState };
   });
 }
 
@@ -1140,6 +1265,12 @@ export async function switchWorkerToTrip(args: {
 
     const liveTarget = liveTrips.get(tripId);
     if (!liveTarget) throw new Error("Trip not found.");
+    const liveCrewUids = getTripCrewUids(liveTarget);
+    if (!liveCrewUids.includes(workerUid) || liveCrewUids.length !== workersToStart.length ||
+        workersToStart.some(uid => !liveCrewUids.includes(uid)) ||
+        liveTarget.active === false || ["complete", "cancelled"].includes(normalizeStatus(liveTarget.status))) {
+      throw new Error("Trip or crew assignments changed. Refresh and try again.");
+    }
 
     const shouldSyncLinkedTickets = args.syncLinkedServiceTicket !== false;
     const linkedTicketIds = new Set<string>();
