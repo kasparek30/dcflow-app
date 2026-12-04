@@ -243,6 +243,45 @@ function legacyTimerForWorker(
   };
 }
 
+// Original crew timers created before explicit participation tracking may lack
+// a first window. A rejoin retains startedAt and the removal audit record.
+// Recover only a provable missing first stint, never include the intervening gap.
+function restoreParticipationWindows(trip: TripTimerLike, uid: string, timer: WorkerTripTimer): WorkerTripTimer {
+  const role = timer.participationRole || timerRoleFromCrew(trip.crewConfirmed || trip.crew, uid);
+  const windows = Array.isArray(timer.participationWindows)
+    ? timer.participationWindows.map(window => ({ ...window })) : [];
+  const originalStart = safeTrim(timer.startedAt);
+  const startMs = parseIsoMs(originalStart);
+  if (!Number.isFinite(startMs)) return timer;
+  if (!windows.length) {
+    return { ...timer, participationWindows: [{
+      joinedAt: timer.joinedAt || originalStart,
+      leftAt: timer.leftAt || (timer.status === "complete" ? timer.endedAt || null : null),
+      participationRole: role,
+    }] };
+  }
+  const firstStartMs = parseIsoMs(windows[0].joinedAt);
+  if (!Number.isFinite(firstStartMs) || startMs >= firstStartMs) return timer;
+  const history = (trip.crewChangeHistory || []).filter(event => event.workerUid === uid);
+  const removal = history.find(event => event.action === "removed" &&
+    parseIsoMs(event.at) >= startMs && parseIsoMs(event.at) <= firstStartMs);
+  if (!removal) return timer;
+  // A mid-trip addition preceding this removal was already recorded explicitly;
+  // do not invent an original stint if the audit shows a different first join.
+  if (history.some(event => event.action === "added" && parseIsoMs(event.effectiveAt || event.at) < parseIsoMs(removal.at))) return timer;
+  const rejoin = history.find(event => event.action === "added" &&
+    (event.effectiveAt || event.at) === windows[0].joinedAt &&
+    parseIsoMs(event.at) >= firstStartMs);
+  const pauseBlocks = rejoin && rejoin.at !== windows[0].joinedAt
+    ? (timer.pauseBlocks || []).map(block => block.startAt === removal.at && block.endAt === rejoin.at
+      ? { ...block, endAt: windows[0].joinedAt } : block)
+    : timer.pauseBlocks;
+  return { ...timer, pauseBlocks, participationWindows: [{
+    joinedAt: originalStart, leftAt: removal.at,
+    participationRole: removal.participationRole || role,
+  }, ...windows] };
+}
+
 export function materializeWorkerTimers(
   trip: TripTimerLike,
   stamp: string,
@@ -258,6 +297,9 @@ export function materializeWorkerTimers(
     if (legacy) existing[uid] = legacy;
   }
 
+  for (const [uid, timer] of Object.entries(existing)) {
+    existing[uid] = restoreParticipationWindows(trip, uid, timer);
+  }
   return existing;
 }
 
@@ -362,7 +404,7 @@ function getTransferredTripMinutes(trip: TripTimerLike, timers: WorkerTimersByUi
 export function getTripActiveMinutesAt(trip: TripTimerLike, referenceMs: number) {
   const existingTimers = trip.workerTimers || {};
   if (Object.values(existingTimers).some(timer => timer.transferredLeadToUid)) {
-    return getTransferredTripMinutes(trip, existingTimers, referenceMs);
+    return getTransferredTripMinutes(trip, materializeWorkerTimers(trip, new Date(referenceMs).toISOString()), referenceMs);
   }
   const explicitTimerUids = trip.workerTimers && typeof trip.workerTimers === "object"
     ? Object.keys(trip.workerTimers) : [];
@@ -710,6 +752,13 @@ export async function addWorkerToActiveTrip(args: {
 
     const timers = materializeWorkerTimers(liveTarget, stamp);
     const previousTimer = timers[workerUid];
+    if (previousTimer && previousTimer.status !== "complete") {
+      throw new Error("This employee still has an active timer on the trip.");
+    }
+    const previousEnd = previousTimer?.leftAt || previousTimer?.endedAt;
+    if (previousEnd && effectiveStartMs < parseIsoMs(previousEnd)) {
+      throw new Error("The rejoin time cannot be before the employee's previous departure.");
+    }
     const targetTimerState = normalizeTimerState(liveTarget.timerState, liveTarget.status);
     const participationWindows = Array.isArray(previousTimer?.participationWindows)
       ? [...previousTimer.participationWindows]
@@ -725,7 +774,7 @@ export async function addWorkerToActiveTrip(args: {
       ? previousTimer.pauseBlocks.map((block) => ({ ...block }))
       : [];
     if (previousTimer?.endedAt) {
-      gapPauseBlocks.push({ startAt: previousTimer.endedAt, endAt: stamp });
+      gapPauseBlocks.push({ startAt: previousTimer.endedAt, endAt: effectiveStartAt });
     }
     if (targetTimerState === "paused") {
       gapPauseBlocks.push({ startAt: stamp, endAt: null });
@@ -862,6 +911,10 @@ export function applyWorkerParticipationAdjustment(args: {
         participationRole: (timer.participationRole || "helper") as TripParticipationRole,
         systemJoinedAt: timer.systemAddedAt || timer.joinedAt || timer.startedAt,
       };
+  const priorWindow = windowIndex > 0 ? windows[windowIndex - 1] : null;
+  if (priorWindow && (!priorWindow.leftAt || joinedMs < parseIsoMs(priorWindow.leftAt))) {
+    throw new Error("The latest participation window cannot overlap an earlier stint.");
+  }
   const previousJoinedAt = currentWindow.joinedAt;
   const previousLeftAt = currentWindow.leftAt || null;
   const nextWindow = { ...currentWindow, joinedAt, leftAt };

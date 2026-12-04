@@ -97,6 +97,7 @@ import {
   removeWorkerFromActiveTrip,
   switchWorkerToTrip,
   type TripParticipationRole,
+  type CrewChangeHistoryEntry,
   type WorkerTimersByUid,
 } from "../../../src/lib/worker-trip-timers";
 import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
@@ -222,6 +223,7 @@ type TripDoc = {
   endedByUid?: string | null;
   pauseBlocks?: PauseBlock[];
   workerTimers?: WorkerTimersByUid | null;
+  crewChangeHistory?: CrewChangeHistoryEntry[] | null;
   actualMinutes?: number | null;
   billableHours?: number | null;
   // Confirmed service closeout time drives timesheets; keep raw timer for audit.
@@ -3790,6 +3792,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
       endedByUid: trip.endedByUid ?? null,
       pauseBlocks: Array.isArray(trip.pauseBlocks) ? trip.pauseBlocks : [],
       workerTimers: trip.workerTimers ?? null,
+      crewChangeHistory: Array.isArray(trip.crewChangeHistory) ? trip.crewChangeHistory : [],
       actualMinutes:
         typeof trip.actualMinutes === "number" ? trip.actualMinutes : null,
       billableHours:
@@ -4410,12 +4413,15 @@ export default function ServiceTicketDetailPage({ params }: Props) {
   function getPartialCrewRows(trip: TripDoc) {
     return Object.entries(trip.workerTimers || {})
       .filter(([, timer]) => Boolean(timer?.addedMidTrip || timer?.removedByUid))
-      .map(([uid, timer]) => ({
+      .map(([uid, rawTimer]) => {
+        const timer = getWorkerTimer(trip, uid) || rawTimer;
+        return {
         uid,
         timer,
         name: String(timer.workerName || userNameByUid[uid] || uid),
         role: timer.participationRole === "helper" ? "Helper" : "Technician",
-      }));
+        };
+      });
   }
 
   function getCrewTimeDraft(
@@ -4491,8 +4497,8 @@ export default function ServiceTicketDetailPage({ params }: Props) {
               Partial crew time review
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              Confirm when each added crew member actually worked. Payroll uses
-              the rounded result below; helper time remains nonbillable.
+              Confirm the latest participation window. Earlier stints are included
+              in the rounded payroll total; helper time remains nonbillable.
             </Typography>
           </Box>
 
@@ -4520,6 +4526,21 @@ export default function ServiceTicketDetailPage({ params }: Props) {
                       )}
                     </Typography>
                   </Box>
+                  {(timer.participationWindows || []).length > 1 ? (
+                    <Stack spacing={0.5}>
+                      <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                        Earlier participation (included in total payroll)
+                      </Typography>
+                      {(timer.participationWindows || []).slice(0, -1).map((window, index) => (
+                        <Typography key={index} variant="caption" color="text.secondary">
+                          {formatCrewTimestamp(window.joinedAt)} – {formatCrewTimestamp(window.leftAt)}
+                        </Typography>
+                      ))}
+                      <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                        Latest participation (editable)
+                      </Typography>
+                    </Stack>
+                  ) : null}
                   <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
                     <TextField
                       fullWidth
