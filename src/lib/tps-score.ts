@@ -31,6 +31,7 @@ export type TPSInput = {
   /** Explicitly confirmed no-materials job (not inferred from missing rows). */
   noMaterialsConfirmed: boolean;
   revenueExcludingTax: number | null;
+  equipmentRevenue?: number | null; // informational, excluded from material and labor scoring
   /** Null means the callback query/link verification has not completed. Empty means verified, none found. */
   callbacks: TPSCallback[] | null;
 };

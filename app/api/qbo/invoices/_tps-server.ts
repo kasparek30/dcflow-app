@@ -3,6 +3,7 @@ import { allocationFingerprint, allocationRows } from './_allocation-server';
 import { calculateAllocation, type AllocationTotal } from '../../../../src/lib/tps-invoice-allocation';
 import { calculateTPS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSCallback } from '../../../../src/lib/tps-score';
 import { validPolicy, readTripHours, readNetCrewDuration, readFinancialTotals, resolveEstimate, resolveNoMaterials } from '../../../../src/lib/tps-source-inputs';
+import { parseEquipmentIds, reviewEquipment } from '../../../../src/lib/tps-equipment';
 import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
 import { getQboCookieValues } from '../_lib';
 type Actor = {uid:string; role:string; name:string};
@@ -36,17 +37,20 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const policyRef=db.collection('tpsSettings').doc('current');
     const policySnap=await tx.get(policyRef);
     const savedPolicy=policySnap.data();
+    const equipmentItemIds=parseEquipmentIds(savedPolicy?.equipmentItemIds??[])??[];
     const approved=!!savedPolicy&&savedPolicy.engineVersion===TPS_ENGINE_VERSION&&validPolicy(savedPolicy.policy);
     const policy:TPSPolicy=approved?{callbackPenalty:savedPolicy!.policy.callbackPenalty,callbackReworkPenalty:savedPolicy!.policy.callbackReworkPenalty}:emptyPolicy;
     const policyVersion=approved?clean(savedPolicy!.policyVersion):null;
     if (settingsAction) {
-      if (action==='settings_view') return {ok:true,policy:!approved&&savedPolicy?.engineVersion==='6.2'&&validPolicy(savedPolicy.policy)?{callbackPenalty:savedPolicy.policy.callbackPenalty,callbackReworkPenalty:savedPolicy.policy.callbackReworkPenalty}:policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
+      if (action==='settings_view') return {ok:true,equipmentItemIds,policy:!approved&&savedPolicy?.engineVersion==='6.2'&&validPolicy(savedPolicy.policy)?{callbackPenalty:savedPolicy.policy.callbackPenalty,callbackReworkPenalty:savedPolicy.policy.callbackReworkPenalty}:policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
       if (body.revision!==ver(policySnap)) throw new RouteError(409,'Settings changed. Reload before saving.');
       const next:TPSPolicy={callbackPenalty:finite(body.callbackPenalty),callbackReworkPenalty:finite(body.callbackReworkPenalty)};
+      const nextEquipment=body.equipmentItemIds===undefined?equipmentItemIds:parseEquipmentIds(body.equipmentItemIds);
+      if(nextEquipment===null) throw new RouteError(400,'Enter unique numeric equipment item IDs; labor (7) and materials (6) are reserved.');
       const note=clean(body.note);
       if (!validPolicy(next)||body.approve!==true||!note||note.length>2000) throw new RouteError(400,'Approve both callback weights (0–20 points each) and enter an approval note.');
       const now=new Date().toISOString(), audit=policyRef.collection('history').doc();
-      const data={schemaVersion:1,engineVersion:TPS_ENGINE_VERSION,policy:next,policyVersion:audit.id,approvedAt:now,approvedByUid:actor.uid,approvedByName:actor.name,approvalNote:note};
+      const data={schemaVersion:1,engineVersion:TPS_ENGINE_VERSION,policy:next,equipmentItemIds:nextEquipment,policyVersion:audit.id,approvedAt:now,approvedByUid:actor.uid,approvedByName:actor.name,approvalNote:note};
       tx.set(policyRef,data);tx.create(audit,data);return {ok:true,policyVersion:audit.id};
     }
     if(automatic&&!approved) return {ok:true,skipped:true};
@@ -90,7 +94,11 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
         const savedIds=Array.isArray(canonical!.linkedTicketIds)?[...canonical!.linkedTicketIds].sort():[];
         const linksOK=ids.length<=20&&ids.includes(ticketId)&&JSON.stringify(ids)===JSON.stringify(savedIds)&&linked.docs.every(d=>{const v=d.data();return v.customerId===customerId&&v.active!==false&&v.status==='invoiced'&&v.billing?.status==='invoiced'&&v.manualCloseout?.method!=='no_charge';});
         if (!linksOK) billingStatus='allocation_pending';
-        else if (invoice!.needsClassificationReview||invoice!.hasUnmappedSalesItems||invoice!.hasGroupedLines||(invoice!.currency&&invoice!.currency!=='USD')) billingStatus='classification_pending';
+        else if (!Array.isArray(invoice!.lines)) billingStatus='classification_pending';
+        else if (reviewEquipment(invoice!,equipmentItemIds).pending) {
+          billingStatus='classification_pending';
+          for(const line of reviewEquipment(invoice!,equipmentItemIds).unknown) warnings.push(`Unrecognized QBO item: ${line.itemName||'Unnamed item'} (ID: ${line.itemId||'missing'}). Review in TPS Settings.`);
+        }
         else {
           try {
             const rows=allocationRows(invoice!); // validates amounts, quantities and reconciliation.
@@ -142,7 +150,7 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const savedCost=costSnap.data();
     const costValid=savedCost?.ticketId===ticketId&&savedCost?.customerId===customerId&&Number.isSafeInteger(savedCost?.costCents)&&savedCost!.costCents>=0;
     const companyMaterialCost=costValid?savedCost!.costCents/100:null;
-    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,actualCrewDurationHours,billingStatus,...financial,companyMaterialCost,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
+    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,actualCrewDurationHours,billingStatus,...financial,equipmentRevenue:billingStatus==='verified'&&totals?totals.otherCents/100:null,companyMaterialCost,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
     const result=calculateTPS(input,policy);
     // Require explicit policy approval even when no attributable callbacks exist.
     if (!approved&&result.status==='scored') {result.status='provisional';result.score=null;result.blockers.push('Management must approve scoring settings.');}

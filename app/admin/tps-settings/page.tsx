@@ -8,7 +8,7 @@ import {useAuthContext} from '../../../src/context/auth-context';
 import {auth} from '../../../src/lib/firebase';
 import {TPS_WEIGHTS,type TPSPolicy} from '../../../src/lib/tps-score';
 import {validPolicy} from '../../../src/lib/tps-source-inputs';
-type Settings={policy:TPSPolicy;approved:boolean;revision:string;policyVersion:string|null;approvedAt:string|null;approvedByName:string|null;engineVersion:string;};
+type Settings={equipmentItemIds?:string[];policy:TPSPolicy;approved:boolean;revision:string;policyVersion:string|null;approvedAt:string|null;approvedByName:string|null;engineVersion:string;};
 async function request(body:Record<string,unknown>,uid:string) {
   const user=auth.currentUser;
   if(!user||user.uid!==uid) throw new Error('Sign in again.');
@@ -25,14 +25,15 @@ async function request(body:Record<string,unknown>,uid:string) {
 function SettingsForm({uid}:{uid:string}) {
   const [settings,setSettings]=useState<Settings|null>(null);
   const [penalty,setPenalty]=useState('2'),[reworkPenalty,setReworkPenalty]=useState('10'),[note,setNote]=useState('');
+  const [equipment,setEquipment]=useState('');
   const [approve,setApprove]=useState(false),[busy,setBusy]=useState(true),[error,setError]=useState(''),[message,setMessage]=useState('');
   const seq=useRef(0);
-  const apply=(s:Settings)=>{setSettings(s);setPenalty(String(s.policy.callbackPenalty??2));setReworkPenalty(String(s.policy.callbackReworkPenalty??10));setNote('');setApprove(false);};
+  const apply=(s:Settings)=>{setSettings(s);setEquipment((s.equipmentItemIds??[]).join(', '));setPenalty(String(s.policy.callbackPenalty??2));setReworkPenalty(String(s.policy.callbackReworkPenalty??10));setNote('');setApprove(false);};
   const load=async()=>{const id=++seq.current;setBusy(true);setError('');try{const s=await request({action:'settings_view'},uid);if(seq.current===id)apply(s);}catch(e){if(seq.current===id){setSettings(null);setError(e instanceof Error?e.message:'Unable to load settings.');}}finally{if(seq.current===id)setBusy(false);}};
   useEffect(()=>{void load();return()=>{seq.current++;};},[uid]); // account-scoped component, discard stale responses
   const labels:Record<string,string>={time:'Time vs Expected',labor:'Labor Performance',materials:'Material Performance',quality:'Quality / Callbacks'};
   const draft:TPSPolicy={callbackPenalty:penalty.trim()?Number(penalty):null,callbackReworkPenalty:reworkPenalty.trim()?Number(reworkPenalty):null};
-  const save=async()=>{if(!settings||busy||!approve||!validPolicy(draft)||!note.trim())return;const id=++seq.current;setBusy(true);setError('');setMessage('');try{await request({action:'save_settings',revision:settings.revision,...draft,note,approve:true},uid);if(seq.current!==id)return;setMessage('Scoring policy saved. Previously saved scores require recalculation.');const s=await request({action:'settings_view'},uid);if(seq.current===id)apply(s);}catch(e){if(seq.current===id)setError(e instanceof Error?e.message:'Unable to save settings.');}finally{if(seq.current===id)setBusy(false);}};
+  const save=async()=>{if(!settings||busy||!approve||!validPolicy(draft)||!note.trim())return;const id=++seq.current;setBusy(true);setError('');setMessage('');try{await request({action:'save_settings',revision:settings.revision,...draft,equipmentItemIds:equipment.split(/[,\s]+/).map(x=>x.trim()).filter(Boolean),note,approve:true},uid);if(seq.current!==id)return;setMessage('Scoring policy saved. Previously saved scores require recalculation.');const s=await request({action:'settings_view'},uid);if(seq.current===id)apply(s);}catch(e){if(seq.current===id)setError(e instanceof Error?e.message:'Unable to save settings.');}finally{if(seq.current===id)setBusy(false);}};
   return <Stack spacing={2}>
     <Box><Typography variant="h4" fontWeight={700}>TPS Settings</Typography><Typography color="text.secondary">Ticket Performance Score · Version 6.3</Typography></Box>
     <Stack direction="row" spacing={1}><Button component={Link} href="/admin">Back to Admin</Button><Button component={Link} href="/admin/tps-reports">TPS Reports</Button></Stack>
@@ -48,6 +49,8 @@ function SettingsForm({uid}:{uid:string}) {
         <Alert severity={settings.approved?'success':'warning'}>{settings.approved?`Approved by ${settings.approvedByName||'management'} on ${settings.approvedAt||'recorded date'}.`:'Version 6.3 policy not yet approved. Confirm both callback weights.'}</Alert>
         <TextField label="Penalty per attributable callback (points)" type="number" value={penalty} onChange={e=>{setPenalty(e.target.value);setApprove(false);}} disabled={busy} helperText="0–20 points per manager-confirmed attributable callback."/>
         <TextField label="Rework penalty per 100% of original duration (points)" type="number" value={reworkPenalty} onChange={e=>{setReworkPenalty(e.target.value);setApprove(false);}} disabled={busy} helperText="0–20 points per 100% rework; 10 means 1 point per 10% of original duration. Uses net timer minutes, not payroll or billed hours."/>
+        <Typography variant="h6">QuickBooks equipment classification</Typography>
+        <TextField label="Approved equipment item IDs" value={equipment} onChange={e=>{setEquipment(e.target.value);setApprove(false);}} disabled={busy} helperText="Comma-separated QBO item IDs for sewer machine, excavator, camera snake, etc. Open TPS on an affected ticket to see the unrecognized item ID. IDs 6 and 7 are reserved. Equipment is included in revenue, not labor or material scoring."/>
         <TextField label="Approval note (required)" multiline minRows={2} value={note} onChange={e=>setNote(e.target.value)} disabled={busy} inputProps={{maxLength:2000}}/>
         <FormControlLabel control={<Checkbox checked={approve} onChange={e=>setApprove(e.target.checked)} disabled={busy}/>} label="I approve these settings and the four-category scoring policy for DCFlow."/>
         <Stack direction="row" spacing={1}><Button variant="contained" disabled={busy||!approve||!validPolicy(draft)||!note.trim()} onClick={()=>void save()}>Save approved policy</Button><Button disabled={busy} onClick={()=>void load()}>Reload</Button></Stack>
