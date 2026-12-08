@@ -2125,6 +2125,10 @@ const canMarkTmReadyToBill =
     return candidates.filter((member) => Boolean(member.uid));
   }, [crewManagerTrip]);
 
+  const crewManagerTransferCandidate = crewManagerCurrentMembers.find(
+    (member) => !member.primary && member.role === "technician",
+  );
+
   const crewManagerPreviousMembers = useMemo(() => {
     if (!crewManagerTrip) return [];
     const current = new Set(crewManagerCurrentMembers.map((member) => member.uid));
@@ -4155,12 +4159,20 @@ const canMarkTmReadyToBill =
     }
   }
 
-  async function removeProjectCrewMember(uid: string) {
+  async function removeProjectCrewMember(uid: string, transferLeadToUid?: string) {
     const trip = crewManagerTrip;
-    if (!trip || !canEditProject || !canCurrentUserEditTrip(trip)) return;
+    if (!trip || crewManagerBusy || !canEditProject || !canCurrentUserEditTrip(trip)) return;
+    if (safeTrim(trip.status).toLowerCase() !== "in_progress") return;
     const member = crewManagerCurrentMembers.find((item) => item.uid === uid);
-    if (!member || member.primary) return;
-    if (!window.confirm(`End ${member.name || member.uid}'s participation on this project trip now?\n\nPreviously worked time will remain recorded.`)) return;
+    if (!member) return;
+    const successor = transferLeadToUid
+      ? crewManagerCurrentMembers.find((item) => item.uid === transferLeadToUid && !item.primary && item.role === "technician")
+      : undefined;
+    if (member.primary ? !successor : Boolean(transferLeadToUid)) return;
+    const confirmation = successor
+      ? `Transfer crew lead to ${successor.name || successor.uid} and release ${member.name || member.uid} now?\n\nOnly the outgoing lead's timer will stop. Their recorded time is preserved. The remaining crew will continue on this project trip.`
+      : `End ${member.name || member.uid}'s participation on this project trip now?\n\nPreviously worked time will remain recorded.`;
+    if (!window.confirm(confirmation)) return;
 
     setCrewManagerBusy(true);
     setCrewManagerError("");
@@ -4170,6 +4182,7 @@ const canMarkTmReadyToBill =
         db,
         tripId: trip.id,
         workerUid: uid,
+        transferLeadToUid: successor?.uid || null,
         actorUid: myUid || null,
         actorName: actorDisplayName,
         actorRole: appUser?.role || null,
@@ -4178,21 +4191,26 @@ const canMarkTmReadyToBill =
         await refreshCrewManagerTrip(trip.id);
       } catch (refreshError) {
         console.error("Crew removed; trip refresh failed", refreshError);
-        setCrewManagerSuccess("Employee removed successfully. Refresh the project page to see the latest crew.");
+        setCrewManagerSuccess(successor
+          ? "Crew lead transferred successfully. Refresh the project page to see the latest crew."
+          : "Employee removed successfully. Refresh the project page to see the latest crew.");
       }
-      setCrewManagerSuccess((previous) => previous || `${member.name || member.uid} left this trip. Their recorded time is preserved.`);
+      setCrewManagerSuccess((previous) => previous || (successor
+        ? `${successor.name || successor.uid} is now the lead technician. ${member.name || member.uid} left the trip; their recorded time is preserved.`
+        : `${member.name || member.uid} left this trip. Their recorded time is preserved.`));
       void recordProjectActivity({
         type: "trip_crew_updated",
-        title: "Project trip crew member removed",
+        title: successor ? "Project trip crew lead transferred" : "Project trip crew member removed",
         description: formatTripScheduleLine(trip),
         details: [
           `Employee: ${member.name || member.uid}`,
           `Role for this trip: ${member.role}`,
+          ...(successor ? [`New lead technician: ${successor.name || successor.uid}`] : []),
           "Earlier worked time preserved in the employee's timer history",
         ],
       });
     } catch (err: any) {
-      setCrewManagerError(err?.message || "Failed to remove employee from project trip.");
+      setCrewManagerError(err?.message || (successor ? "Failed to transfer project crew lead." : "Failed to remove employee from project trip."));
     } finally {
       setCrewManagerBusy(false);
     }
@@ -6878,7 +6896,7 @@ if (nextStatus === "active_work") {
                     : " • Time & Materials / Project Trip"}
                 </Typography>
                 <Alert severity="info" variant="outlined">
-                  Joining starts the employee's individual work timer. Removing a crew member ends only that employee's time; previously recorded minutes remain available for closeout and payroll. Helpers are nonbillable.
+                  Joining starts the employee's individual work timer. Removing a crew member ends only that employee's time; previously recorded minutes remain available for closeout and payroll. Helpers are nonbillable. To release the lead technician, use Transfer Lead when another technician is assigned. This keeps the same project trip and preserves the other crew timers.
                 </Alert>
 
                 <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Currently Assigned</Typography>
@@ -6903,7 +6921,16 @@ if (nextStatus === "active_work") {
                               </Typography>
                             </Box>
                             {member.primary ? (
-                              <Chip label="Lead" size="small" variant="outlined" />
+                              <Stack spacing={0.75} alignItems="flex-end" sx={{ flexShrink: 0 }}>
+                                <Chip label="Lead" size="small" variant="outlined" />
+                                {crewManagerTransferCandidate && (
+                                  <Button size="small" variant="outlined"
+                                    disabled={crewManagerBusy || !canEditProject || !canCurrentUserEditTrip(crewManagerTrip) || safeTrim(crewManagerTrip.status) !== "in_progress"}
+                                    onClick={() => void removeProjectCrewMember(member.uid, crewManagerTransferCandidate.uid)}>
+                                    Transfer Lead
+                                  </Button>
+                                )}
+                              </Stack>
                             ) : (
                               <Button size="small" color="error" variant="outlined"
                                 disabled={crewManagerBusy || !canEditProject || safeTrim(crewManagerTrip.status) !== "in_progress"}
