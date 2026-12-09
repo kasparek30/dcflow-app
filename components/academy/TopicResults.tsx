@@ -1,0 +1,7 @@
+'use client';
+import { Box,Stack,Typography,LinearProgress,Divider } from '@mui/material';
+import { topicResults,type Result } from '../../src/lib/academy/core';
+export default function TopicResults({results}:{results:Result[]}) {
+ const topics=topicResults(results);const total=results.reduce((n,r)=>n+r.total,0);const correct=results.reduce((n,r)=>n+r.score,0);
+ return <Stack spacing={1.5}><Divider/><Typography variant="h6" fontWeight={700}>Knowledge by topic</Typography><Typography variant="body2" color="text.secondary">{total?`${Math.round(correct/total*100)}% overall · ${total} answers · ${results.length} quizzes`:'Complete a quiz to start building your results.'}</Typography>{topics.map(t=>{const status=t.total<10?'Insufficient data':t.accuracy>=90?'Proficient':t.accuracy>=75?'Developing':'Needs study';return <Box key={t.category}><Typography variant="body2" fontWeight={600}>{t.category} · {Math.round(t.accuracy)}%</Typography><LinearProgress variant="determinate" value={t.accuracy} color={t.total<10?'primary':t.accuracy>=90?'success':t.accuracy>=75?'primary':'warning'}/><Typography variant="caption" color="text.secondary">{t.correct}/{t.total} correct · {status}</Typography></Box>;})}<Typography variant="caption" color="text.secondary">Quiz accuracy only, not a certification of practical skill. Topics with fewer than 10 answers have insufficient data for a rating.</Typography></Stack>;
+}

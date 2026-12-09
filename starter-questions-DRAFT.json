@@ -1,0 +1,422 @@
+[
+  {
+    "id": "core-001",
+    "category": "Plumbing mathematics",
+    "prompt": "A drain is designed with a uniform slope of 1/4 inch per foot. What is the total fall over 28 feet?",
+    "choices": [
+      "3.5 inches",
+      "7 inches",
+      "14 inches",
+      "28 inches"
+    ],
+    "correctIndex": 1,
+    "explanation": "Multiply 28 feet by 0.25 inch per foot: 7 inches.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-002",
+    "category": "Materials",
+    "prompt": "Which copper water tube type has the greatest wall thickness for the same nominal size?",
+    "choices": [
+      "Type M",
+      "Type L",
+      "Type K",
+      "All three are equal"
+    ],
+    "correctIndex": 2,
+    "explanation": "Type K has the thickest wall among these three types.",
+    "source": "ASTM B88; Copper Development Association, Copper Tube Handbook"
+  },
+  {
+    "id": "core-003",
+    "category": "Water distribution",
+    "prompt": "Which condition describes backsiphonage?",
+    "choices": [
+      "Downstream pressure exceeds supply pressure",
+      "Supply pressure falls below atmospheric pressure and draws liquid backward",
+      "Water expands in a closed heated system",
+      "Water flows normally from a higher to lower pressure"
+    ],
+    "correctIndex": 1,
+    "explanation": "Subatmospheric pressure in the supply can draw contaminated liquid backward through a cross-connection.",
+    "source": "2018 IPC Chapter 2; Chapter 6 backflow protection"
+  },
+  {
+    "id": "core-004",
+    "category": "Venting",
+    "prompt": "Which function is performed by the drainage vent system?",
+    "choices": [
+      "Increasing fixture water pressure",
+      "Heating the waste stream",
+      "Protecting trap seals from pressure fluctuations",
+      "Filtering solids from wastewater"
+    ],
+    "correctIndex": 2,
+    "explanation": "Vents allow air movement to limit pressure differences that can disturb trap seals.",
+    "source": "2018 IPC Chapter 9, Vents"
+  },
+  {
+    "id": "core-005",
+    "category": "Traps",
+    "prompt": "What is the principal purpose of the liquid seal in a fixture trap?",
+    "choices": [
+      "Prevent sewer gases from entering occupied spaces",
+      "Increase drainage flow velocity",
+      "Reduce supply water pressure",
+      "Collect all solids from the fixture"
+    ],
+    "correctIndex": 0,
+    "explanation": "The water seal forms a barrier against drainage-system gases.",
+    "source": "2018 IPC Chapter 10, Traps"
+  },
+  {
+    "id": "core-006",
+    "category": "Plumbing mathematics",
+    "prompt": "A 36-foot pipe run has a total fall of 9 inches. What is its average slope in inches per foot?",
+    "choices": [
+      "1/8 inch",
+      "1/4 inch",
+      "3/8 inch",
+      "1/2 inch"
+    ],
+    "correctIndex": 1,
+    "explanation": "9 inches divided by 36 feet equals 0.25 inch per foot.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-007",
+    "category": "Water heaters",
+    "prompt": "What happens to the volume of a given mass of liquid water as it is heated from 60\u00b0F to 120\u00b0F?",
+    "choices": [
+      "It remains constant",
+      "It decreases",
+      "It increases",
+      "It alternates between increasing and decreasing"
+    ],
+    "correctIndex": 2,
+    "explanation": "In this temperature range, heating water increases its volume.",
+    "source": "Water thermal expansion; 2018 IPC Chapter 6 thermal expansion control"
+  },
+  {
+    "id": "core-008",
+    "category": "Water distribution",
+    "prompt": "Which device is intended to reduce excessive incoming water pressure to a controlled downstream pressure?",
+    "choices": [
+      "Check valve",
+      "Pressure-reducing valve",
+      "Gate valve",
+      "Vacuum breaker"
+    ],
+    "correctIndex": 1,
+    "explanation": "A pressure-reducing valve regulates downstream pressure.",
+    "source": "2018 IPC \u00a7604.8"
+  },
+  {
+    "id": "core-009",
+    "category": "Sanitary drainage",
+    "prompt": "What is the purpose of a cleanout in a drainage system?",
+    "choices": [
+      "Admit potable water",
+      "Regulate gas pressure",
+      "Provide access for inspecting or clearing piping",
+      "Measure fixture water consumption"
+    ],
+    "correctIndex": 2,
+    "explanation": "Cleanouts provide access for maintenance and obstruction removal.",
+    "source": "2018 IPC Chapter 7, cleanouts"
+  },
+  {
+    "id": "core-010",
+    "category": "Plumbing mathematics",
+    "prompt": "How many inches are in 7 feet 9 inches?",
+    "choices": [
+      "81",
+      "87",
+      "93",
+      "99"
+    ],
+    "correctIndex": 2,
+    "explanation": "7 \u00d7 12 + 9 = 93 inches.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-011",
+    "category": "Fuel gas",
+    "prompt": "Which property distinguishes natural gas from propane vapor at the same temperature and pressure?",
+    "choices": [
+      "Natural gas is generally lighter than air; propane vapor is heavier",
+      "Both are heavier than air",
+      "Natural gas is heavier than air; propane vapor is lighter",
+      "Both have identical density"
+    ],
+    "correctIndex": 0,
+    "explanation": "Typical natural gas is primarily methane; propane vapor is denser than air.",
+    "source": "NIOSH Pocket Guide to Chemical Hazards: methane and propane"
+  },
+  {
+    "id": "core-012",
+    "category": "Materials",
+    "prompt": "What is the purpose of a dielectric fitting between dissimilar metals in a water system?",
+    "choices": [
+      "Raise the pressure rating",
+      "Reduce galvanic corrosion by interrupting electrical contact",
+      "Reduce the nominal diameter",
+      "Increase water temperature"
+    ],
+    "correctIndex": 1,
+    "explanation": "Electrical isolation reduces galvanic interaction when appropriate for the materials and installation.",
+    "source": "2018 IPC Chapter 6; dissimilar materials and joints"
+  },
+  {
+    "id": "core-013",
+    "category": "Plumbing mathematics",
+    "prompt": "A pipe is cut into three lengths of 2 feet 8 inches each. Ignoring cutting loss, how much pipe is required?",
+    "choices": [
+      "7 feet",
+      "7 feet 6 inches",
+      "8 feet",
+      "8 feet 6 inches"
+    ],
+    "correctIndex": 2,
+    "explanation": "Each piece is 32 inches; 96 inches equals 8 feet.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-014",
+    "category": "Water distribution",
+    "prompt": "Which term describes an actual or potential connection between a potable water supply and a source of contamination?",
+    "choices": [
+      "Air gap",
+      "Cross-connection",
+      "Fixture drain",
+      "Indirect waste pipe"
+    ],
+    "correctIndex": 1,
+    "explanation": "A cross-connection can permit contamination of potable water if not protected.",
+    "source": "2018 IPC Chapter 2 definitions"
+  },
+  {
+    "id": "core-015",
+    "category": "Water heaters",
+    "prompt": "Which device protects a storage water heater against excessive temperature and pressure?",
+    "choices": [
+      "Flow restrictor",
+      "Pressure-reducing valve",
+      "Temperature and pressure relief valve",
+      "Vacuum breaker alone"
+    ],
+    "correctIndex": 2,
+    "explanation": "A T&P relief valve provides protection against excessive temperature and pressure.",
+    "source": "2018 IPC Chapter 5, safety devices"
+  },
+  {
+    "id": "core-016",
+    "category": "Plumbing mathematics",
+    "prompt": "At a constant flow of 6 gallons per minute, how long does it take to deliver 42 gallons?",
+    "choices": [
+      "6 minutes",
+      "7 minutes",
+      "8 minutes",
+      "9 minutes"
+    ],
+    "correctIndex": 1,
+    "explanation": "Time equals volume divided by flow: 42 \u00f7 6 = 7 minutes.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-017",
+    "category": "Venting",
+    "prompt": "What condition is most directly associated with negative pressure drawing water out of a fixture trap?",
+    "choices": [
+      "Backpressure",
+      "Thermal expansion",
+      "Siphonage",
+      "Water hammer"
+    ],
+    "correctIndex": 2,
+    "explanation": "Siphonage can draw water out of a trap due to a pressure difference.",
+    "source": "2018 IPC Chapter 9, venting and trap seal protection"
+  },
+  {
+    "id": "core-018",
+    "category": "Water distribution",
+    "prompt": "What distinguishes static water pressure from flowing pressure?",
+    "choices": [
+      "Static pressure is measured with no flow at the measurement condition",
+      "Static pressure is always zero",
+      "Static pressure is measured only at the highest flow rate",
+      "Static pressure exists only in hot water pipes"
+    ],
+    "correctIndex": 0,
+    "explanation": "Static pressure is measured when the relevant system is not flowing.",
+    "source": "2018 IPC Chapter 6, water pressure"
+  },
+  {
+    "id": "core-019",
+    "category": "Plumbing mathematics",
+    "prompt": "A pipe rises 10 feet vertically. Using 0.433 psi per foot of water head, what is the pressure difference?",
+    "choices": [
+      "0.433 psi",
+      "2.33 psi",
+      "4.33 psi",
+      "43.3 psi"
+    ],
+    "correctIndex": 2,
+    "explanation": "10 \u00d7 0.433 = 4.33 psi.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-020",
+    "category": "Sanitary drainage",
+    "prompt": "What is the principal purpose of a sewage ejector serving fixtures below the gravity sewer elevation?",
+    "choices": [
+      "Reduce hot water temperature",
+      "Lift sewage to a point where it can discharge",
+      "Add air to the potable supply",
+      "Provide a trap seal primer"
+    ],
+    "correctIndex": 1,
+    "explanation": "An ejector lifts wastewater when gravity discharge alone is not possible.",
+    "source": "2018 IPC Chapter 7, sumps and ejectors"
+  },
+  {
+    "id": "core-021",
+    "category": "Materials",
+    "prompt": "What does a pipe union allow a plumber to do?",
+    "choices": [
+      "Join pipe ends so they can later be separated without rotating the whole pipe run",
+      "Increase a pipe\u2019s nominal size without a fitting",
+      "Prevent reverse flow automatically",
+      "Measure pressure without a gauge"
+    ],
+    "correctIndex": 0,
+    "explanation": "A union permits disconnection of piping for service or replacement.",
+    "source": "Trade terminology \u2014 piping fittings"
+  },
+  {
+    "id": "core-022",
+    "category": "Traps",
+    "prompt": "Which device replenishes water in a trap that is subject to evaporation?",
+    "choices": [
+      "Check valve",
+      "Pressure regulator",
+      "Trap seal primer",
+      "Expansion tank"
+    ],
+    "correctIndex": 2,
+    "explanation": "A trap primer adds water to maintain the trap seal.",
+    "source": "2018 IPC \u00a71002.4.1"
+  },
+  {
+    "id": "core-023",
+    "category": "Plumbing mathematics",
+    "prompt": "A cylindrical tank contains 20 US gallons. Using 231 cubic inches per gallon, what is the volume in cubic inches?",
+    "choices": [
+      "2,310",
+      "4,620",
+      "5,775",
+      "8,320"
+    ],
+    "correctIndex": 1,
+    "explanation": "20 \u00d7 231 = 4,620 cubic inches.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-024",
+    "category": "Water distribution",
+    "prompt": "Which condition describes backpressure backflow?",
+    "choices": [
+      "The downstream pressure is greater than the supply pressure",
+      "The supply pressure is greater than the downstream pressure during normal flow",
+      "Both systems have equal pressure and no flow",
+      "A trap loses water through evaporation"
+    ],
+    "correctIndex": 0,
+    "explanation": "Higher downstream pressure can push fluid backward into the supply.",
+    "source": "2018 IPC Chapter 2; Chapter 6 backflow protection"
+  },
+  {
+    "id": "core-025",
+    "category": "Plumbing mathematics",
+    "prompt": "A pump delivers 15 gallons per minute for 12 minutes. What volume is delivered?",
+    "choices": [
+      "120 gallons",
+      "150 gallons",
+      "180 gallons",
+      "210 gallons"
+    ],
+    "correctIndex": 2,
+    "explanation": "15 \u00d7 12 = 180 gallons.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-026",
+    "category": "Water heaters",
+    "prompt": "In a closed water supply system, what is the intended function of a properly sized potable-water expansion tank?",
+    "choices": [
+      "Increase burner input",
+      "Accommodate the increased volume of heated water",
+      "Replace the T&P relief valve",
+      "Prevent all heat loss"
+    ],
+    "correctIndex": 1,
+    "explanation": "The tank provides a compressible volume for water expansion. It does not replace safety relief devices.",
+    "source": "2018 IPC Chapter 6 thermal expansion control"
+  },
+  {
+    "id": "core-027",
+    "category": "Plumbing mathematics",
+    "prompt": "A straight pipe must span 48 inches between two reference marks. Each end fitting occupies 2 inches within that span. What is the required straight pipe length under these assumptions?",
+    "choices": [
+      "42 inches",
+      "44 inches",
+      "46 inches",
+      "48 inches"
+    ],
+    "correctIndex": 1,
+    "explanation": "48 \u2212 2 \u2212 2 = 44 inches. Actual fitting takeoff must be verified.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  },
+  {
+    "id": "core-028",
+    "category": "Sanitary drainage",
+    "prompt": "Which term describes wastewater containing human excrement?",
+    "choices": [
+      "Potable water",
+      "Storm water",
+      "Sewage",
+      "Condensate"
+    ],
+    "correctIndex": 2,
+    "explanation": "Sewage includes liquid waste containing animal or vegetable matter and potentially human excrement.",
+    "source": "2018 IPC Chapter 2 definitions"
+  },
+  {
+    "id": "core-029",
+    "category": "Water distribution",
+    "prompt": "An air gap used for potable-water protection is fundamentally which type of separation?",
+    "choices": [
+      "Physical unobstructed vertical separation",
+      "Mechanical check valve",
+      "A submerged hose connection",
+      "A pressure regulator"
+    ],
+    "correctIndex": 0,
+    "explanation": "A physical separation between the outlet and flood-level rim helps prevent backflow.",
+    "source": "2018 IPC Chapter 2 definitions; Chapter 6"
+  },
+  {
+    "id": "core-030",
+    "category": "Plumbing mathematics",
+    "prompt": "A pipe run is 16 feet long and has a uniform slope of 1/8 inch per foot. What is the fall?",
+    "choices": [
+      "1 inch",
+      "2 inches",
+      "3 inches",
+      "4 inches"
+    ],
+    "correctIndex": 1,
+    "explanation": "16 \u00d7 1/8 = 2 inches. This is a calculation, not a statement of permitted code slope.",
+    "source": "Trade mathematics \u2014 dimensional arithmetic (original practice)"
+  }
+]

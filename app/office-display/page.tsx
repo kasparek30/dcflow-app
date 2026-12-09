@@ -41,7 +41,8 @@ import ProtectedPage from "../../components/ProtectedPage";
 import { useAuthContext } from "../../src/context/auth-context";
 import { db } from "../../src/lib/firebase";
 import {
-  getWorkerTimerStatus,
+  getWorkerTimer,
+  type CrewChangeHistoryEntry,
   type WorkerTimersByUid,
 } from "../../src/lib/worker-trip-timers";
 
@@ -78,6 +79,9 @@ type TripDoc = {
   link?: TripLink | null;
   timerState?: string | null;
   workerTimers?: WorkerTimersByUid | null;
+  crewChangeHistory?: CrewChangeHistoryEntry[] | null;
+  actualStartAt?: string | null;
+  actualEndAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -193,7 +197,39 @@ function firstNameOnly(name?: string) {
   return trimmed.split(/\s+/)[0] || trimmed;
 }
 
-function tripTimerStatusForRow(t: TripDoc, _workerUid: string | null) {
+function latestCrewChange(t: TripDoc, uid: string) {
+  // The writer appends audit events in transaction order. Do not sort by
+  // effectiveAt: a backdated join is still the most recent membership change.
+  const events = (t.crewChangeHistory || []).filter((event) => event.workerUid === uid);
+  return events[events.length - 1];
+}
+
+function assignedCrewUids(t: TripDoc) {
+  const crew = t.crewConfirmed || t.crew;
+  return [crew?.primaryTechUid, crew?.secondaryTechUid, crew?.helperUid, crew?.secondaryHelperUid]
+    .map((uid) => String(uid || "").trim()).filter(Boolean);
+}
+
+function hasLeftTrip(t: TripDoc, uid: string) {
+  const last = latestCrewChange(t, uid);
+  if (last?.action === "removed") return true;
+  if (last?.action === "added") return false;
+  const timer = t.workerTimers?.[uid];
+  // Legacy records may retain a completed timer without the audit event.
+  return !assignedCrewUids(t).includes(uid) && Boolean(timer) &&
+    normalizeStatus(timer?.status) === "complete" && Boolean(timer?.leftAt || timer?.endedAt);
+}
+
+function tripTimerStatusForRow(t: TripDoc, workerUid: string | null) {
+  if (workerUid) {
+    if (hasLeftTrip(t, workerUid)) return "left";
+    const status = normalizeStatus(t.status);
+    if (status === "complete" || status === "completed" || status === "cancelled") return "complete";
+    const workerStatus = normalizeStatus(t.workerTimers?.[workerUid]?.status);
+    if (workerStatus === "running" || workerStatus === "paused" || workerStatus === "complete") {
+      return workerStatus;
+    }
+  }
   // Office Display represents the shared trip state. A running signal from
   // either the top-level timerState or any crew worker timer must win over an
   // older/stale paused worker entry.
@@ -320,12 +356,19 @@ function tripTimeText(t: TripDoc) {
 
 function tripRowUids(t: TripDoc): string[] {
   const uids = [
-    String(t.crew?.primaryTechUid || "").trim(),
-    String(t.crew?.secondaryTechUid || "").trim(),
-    String(t.crewConfirmed?.primaryTechUid || "").trim(),
-    String(t.crewConfirmed?.secondaryTechUid || "").trim(),
-  ].filter(Boolean);
-
+    t.crew?.primaryTechUid,
+    t.crew?.secondaryTechUid,
+    t.crewConfirmed?.primaryTechUid,
+    t.crewConfirmed?.secondaryTechUid,
+    // Preserve technician participation even after the worker's crew slot is cleared.
+    ...Object.entries(t.workerTimers || {})
+      .filter(([, timer]) => timer.participationRole === "technician" ||
+        timer.participationWindows?.some((window) => window.participationRole === "technician"))
+      .map(([uid]) => uid),
+    ...(t.crewChangeHistory || [])
+      .filter((event) => event.participationRole === "technician")
+      .map((event) => event.workerUid),
+  ].map((uid) => String(uid || "").trim()).filter(Boolean);
   return Array.from(new Set(uids));
 }
 
@@ -508,6 +551,7 @@ export default function OfficeDisplayPage() {
   const [error, setError] = useState("");
 
   const [techs, setTechs] = useState<TechRow[]>([]);
+  const [workerNames, setWorkerNames] = useState<Record<string, string>>({});
   const [trips, setTrips] = useState<TripDoc[]>([]);
   const [eventsByDate, setEventsByDate] = useState<Record<string, CompanyEvent[]>>({});
   const [holidaysByDate, setHolidaysByDate] = useState<Record<string, CompanyHoliday[]>>({});
@@ -556,7 +600,7 @@ export default function OfficeDisplayPage() {
       onSnapshot(
         qUsers,
         (snap) => {
-          const items = snap.docs
+          const users = snap.docs
             .map((ds) => {
               const d = ds.data() as any;
               return {
@@ -565,7 +609,9 @@ export default function OfficeDisplayPage() {
                 role: String(d.role ?? ""),
                 active: Boolean(d.active ?? false),
               };
-            })
+            });
+          setWorkerNames(Object.fromEntries(users.map((u) => [u.uid, u.name])));
+          const items = users
             .filter((u) => u.active && u.role === "technician")
             .map((u) => ({ uid: u.uid, name: u.name }))
             .sort((a, b) => a.name.localeCompare(b.name));
@@ -611,6 +657,9 @@ export default function OfficeDisplayPage() {
                 d.workerTimers && typeof d.workerTimers === "object"
                   ? d.workerTimers
                   : null,
+              crewChangeHistory: Array.isArray(d.crewChangeHistory) ? d.crewChangeHistory : [],
+              actualStartAt: d.actualStartAt ?? d.startedAt ?? null,
+              actualEndAt: d.actualEndAt ?? d.completedAt ?? null,
               createdAt: d.createdAt ?? undefined,
               updatedAt: d.updatedAt ?? undefined,
             };
@@ -982,12 +1031,24 @@ export default function OfficeDisplayPage() {
       out.push({ key: "UNASSIGNED", label: "Unassigned", uid: null });
     }
 
-    for (const t of techs) {
-      out.push({ key: t.uid, label: t.name, uid: t.uid });
+    const byUid = new Map(techs.map((t) => [t.uid, t.name]));
+    for (const trip of trips) {
+      for (const uid of tripRowUids(trip)) {
+        if (byUid.has(uid)) continue;
+        const name = workerNames[uid] || trip.workerTimers?.[uid]?.workerName ||
+          latestCrewChange(trip, uid)?.workerName ||
+          (trip.crewConfirmed?.primaryTechUid === uid ? trip.crewConfirmed.primaryTechName : null) ||
+          (trip.crewConfirmed?.secondaryTechUid === uid ? trip.crewConfirmed.secondaryTechName : null) ||
+          (trip.crew?.primaryTechUid === uid ? trip.crew.primaryTechName : null) ||
+          (trip.crew?.secondaryTechUid === uid ? trip.crew.secondaryTechName : null) || "Unknown worker";
+        byUid.set(uid, name);
+      }
     }
-
+    for (const [uid, name] of Array.from(byUid.entries()).sort((a, b) => a[1].localeCompare(b[1]))) {
+      out.push({ key: uid, label: name, uid });
+    }
     return out;
-  }, [techs, trips, weekStartIso, weekEndIso]);
+  }, [techs, workerNames, trips, weekStartIso, weekEndIso]);
 
   const grid = useMemo(() => {
     const out = new Map<string, Map<string, TripDoc[]>>();
@@ -1051,18 +1112,38 @@ export default function OfficeDisplayPage() {
         ticketStatus === "follow-up" ||
         ticketOutcome === "follow_up" ||
         ticketOutcome === "follow-up");
-    const tone = isFollowUp
+    const rowTimerStatus = tripTimerStatusForRow(t, workerUid);
+    const hasLeft = rowTimerStatus === "left";
+    const workerTimer = workerUid && t.workerTimers?.[workerUid] ? getWorkerTimer(t, workerUid) : null;
+    const windows = workerTimer?.participationWindows || [];
+    const lastChange = workerUid ? latestCrewChange(t, workerUid) : undefined;
+    const formatStamp = (value?: string | null) => {
+      if (!value) return "";
+      const date = new Date(value);
+      return Number.isFinite(date.getTime()) ? date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/Chicago" }) : "";
+    };
+    const participationText = hasLeft
+      ? `Left ${formatStamp(workerTimer?.leftAt || workerTimer?.endedAt || lastChange?.at)}`.trim()
+      : windows.length > 1
+        ? `Rejoined ${formatStamp(windows[windows.length - 1]?.joinedAt)}`.trim()
+        : lastChange?.action === "added"
+          ? `Joined ${formatStamp(lastChange.effectiveAt || lastChange.at)}`.trim()
+          : "";
+    const tone = hasLeft
+      ? { label: "Left trip", bg: "rgba(148,163,184,0.12)", border: "rgba(148,163,184,0.24)", color: "#E2E8F0" }
+      : isFollowUp
       ? {
           label: "Follow-Up",
           bg: "rgba(168,85,247,0.12)",
           border: "rgba(168,85,247,0.28)",
           color: "#E9D5FF",
         }
-      : statusTone(t.status);
+      : rowTimerStatus === "complete" && normalizeStatus(t.status) === "in_progress"
+        ? statusTone("complete")
+        : statusTone(t.status);
     const isCompleted =
       normalizeStatus(t.status) === "complete" ||
       normalizeStatus(t.status) === "completed";
-    const rowTimerStatus = tripTimerStatusForRow(t, workerUid);
     const isActiveNow = rowTimerStatus === "running";
     const isPausedNow = rowTimerStatus === "paused";
 
@@ -1108,7 +1189,7 @@ export default function OfficeDisplayPage() {
         elevation={0}
         sx={{
           px: 0.9,
-          py: isCompleted ? 0.7 : 0.9,
+          py: isCompleted || hasLeft ? 0.7 : 0.9,
           borderRadius: 1.75,
           minHeight: 0,
           position: "relative",
@@ -1322,7 +1403,13 @@ export default function OfficeDisplayPage() {
             ) : null}
           </Stack>
 
-          {!isCompleted ? (
+          {participationText ? (
+            <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}>
+              {participationText}
+              {windows.length > 1 ? ` • ${windows.length} visits` : ""}
+            </Typography>
+          ) : null}
+          {!isCompleted && !hasLeft ? (
             <Stack spacing={0.35}>
               <Stack direction="row" spacing={0.5} alignItems="center">
                 <ScheduleRoundedIcon

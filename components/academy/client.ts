@@ -1,0 +1,2 @@
+import { auth } from '../../src/lib/firebase';
+export async function academyRequest<T>(action:string,params:Record<string,unknown>={}):Promise<T>{const user=auth.currentUser;if(!user)throw new Error('Sign in again.');const token=await user.getIdToken();const res=await fetch('/api/academy',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`},body:JSON.stringify({action,...params})});const data=await res.json();if(!res.ok)throw new Error(data.error||'Academy request failed.');return data as T;}

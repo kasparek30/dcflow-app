@@ -263,6 +263,7 @@ export default function AdminHomePage() {
   ];
 
   const reportTools: AdminToolCardProps[] = [
+    { href: "/admin/academy", title: "DCFlow Academy", description: "Daily plumbing quizzes, employee results, and question bank management.", icon: <AssessmentRoundedIcon sx={{ fontSize: 22 }} /> },
     {
       href: "/admin/tps-reports",
       title: "TPS Reports",

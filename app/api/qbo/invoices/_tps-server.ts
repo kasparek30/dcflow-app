@@ -2,7 +2,7 @@ import { RouteError, clean, finite, hash, validId, normalizeInvoice } from './_b
 import { allocationFingerprint, allocationRows } from './_allocation-server';
 import { calculateAllocation, type AllocationTotal } from '../../../../src/lib/tps-invoice-allocation';
 import { calculateTPS, TPS_ENGINE_VERSION, type TPSInput, type TPSPolicy, type TPSCallback } from '../../../../src/lib/tps-score';
-import { validPolicy, readTripHours, readNetCrewDuration, readFinancialTotals, resolveEstimate, resolveNoMaterials } from '../../../../src/lib/tps-source-inputs';
+import { validPolicy, readTripHours, readNetCrewDuration, readFinancialTotals, resolveEstimate, resolveNoMaterials, needsLegacyPayroll, prepareTpsLaborRows, type LegacyPayroll } from '../../../../src/lib/tps-source-inputs';
 import { parseEquipmentIds, reviewEquipment } from '../../../../src/lib/tps-equipment';
 import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
 import { getQboCookieValues } from '../_lib';
@@ -42,7 +42,7 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const policy:TPSPolicy=approved?{callbackPenalty:savedPolicy!.policy.callbackPenalty,callbackReworkPenalty:savedPolicy!.policy.callbackReworkPenalty}:emptyPolicy;
     const policyVersion=approved?clean(savedPolicy!.policyVersion):null;
     if (settingsAction) {
-      if (action==='settings_view') return {ok:true,equipmentItemIds,policy:!approved&&savedPolicy?.engineVersion==='6.2'&&validPolicy(savedPolicy.policy)?{callbackPenalty:savedPolicy.policy.callbackPenalty,callbackReworkPenalty:savedPolicy.policy.callbackReworkPenalty}:policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
+      if (action==='settings_view') return {ok:true,equipmentItemIds,policy:!approved&&savedPolicy&&['6.2','6.3'].includes(savedPolicy.engineVersion)&&validPolicy(savedPolicy.policy)?{callbackPenalty:savedPolicy.policy.callbackPenalty,callbackReworkPenalty:savedPolicy.policy.callbackReworkPenalty}:policy,approved,policyVersion,revision:ver(policySnap),approvedAt:approved?savedPolicy!.approvedAt:null,approvedByName:approved?savedPolicy!.approvedByName:null,engineVersion:TPS_ENGINE_VERSION};
       if (body.revision!==ver(policySnap)) throw new RouteError(409,'Settings changed. Reload before saving.');
       const next:TPSPolicy={callbackPenalty:finite(body.callbackPenalty),callbackReworkPenalty:finite(body.callbackReworkPenalty)};
       const nextEquipment=body.equipmentItemIds===undefined?equipmentItemIds:parseEquipmentIds(body.equipmentItemIds);
@@ -63,8 +63,18 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     if (tripSnap.size>100) throw new RouteError(409,'More than 100 linked trips; administrative review required.');
     const tripDocs=tripSnap.docs;
     const sources:FirebaseFirestore.DocumentSnapshot[]=[ticketSnap,recordSnap,targetSnap,policySnap,costSnap,...tripDocs];
-    const hours=readTripHours(tripDocs.map(d=>d.data()));
-    const actualCrewDurationHours=readNetCrewDuration(tripDocs.map(d=>d.data()));
+    const tripData=tripDocs.map(d=>({...d.data(),id:d.id}));
+    const legacyPayroll:LegacyPayroll={ticketId,byTrip:Object.create(null)};
+    // Read matching historical entries only. Never write payroll or backfill trips.
+    // Limit per trip; oversized results remain unverified. Include every fetched
+    // entry revision in the assessment fingerprint so changes invalidate snapshots.
+    for(const tr of tripData.filter(needsLegacyPayroll)){
+      const entries=await tx.get(db.collection('timeEntries').where('tripId','==',tr.id).limit(25));
+      sources.push(...entries.docs);
+      if(entries.size<25)legacyPayroll.byTrip[tr.id]=entries.docs.map(d=>d.data());
+    }
+    const hours=readTripHours(tripData,legacyPayroll);
+    const actualCrewDurationHours=readNetCrewDuration(tripData);
     const warnings=[...hours.warnings];
     const customerId=clean(t.customerId);
     const closed=t.active!==false&&t.status==='invoiced'&&t.billing?.status==='invoiced'&&validId(customerId);
@@ -79,6 +89,8 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     const estimateConfirmed=resolveEstimate(expectedMinutes,targetValid&&typeof target?.estimateConfirmed==='boolean'?target.estimateConfirmed:null);
     let billingStatus:TPSInput['billingStatus']='missing';
     let totals:AllocationTotal|null=null;
+    let laborHoursVerified=false;
+    let laborDetails:Pick<TPSInput,'grossBilledLaborHours'|'laborCreditAmount'|'laborReferenceRate'>={grossBilledLaborHours:null,laborCreditAmount:null,laborReferenceRate:null};
     let invoiceSyncedAt:string|null=null;
     const invoiceId=clean(t.billing?.qboInvoiceId);
     if (billed&&realmId&&validId(invoiceId)&&r!.invoiceRecordId===hash([realmId,invoiceId])) {
@@ -101,15 +113,31 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
         }
         else {
           try {
-            const rows=allocationRows(invoice!); // validates amounts, quantities and reconciliation.
+            const originalRows=allocationRows(invoice!); // validates invoice amounts and reconciliation
+            const normalized=prepareTpsLaborRows(originalRows);
+            const rows=normalized.rows;
+            // Separate original positive hours and signed labor credits, using the
+            // exact same saved allocation shares. These are informational only.
+            const infoRows=originalRows.map(row=>({...row,
+              laborMicros:row.kind==='labor'&&row.cents>0?Math.max(0,row.laborMicros):0,
+              cents:row.kind==='labor'?Math.min(0,row.cents):0}));
+            const assignLaborDetails=(info:AllocationTotal|null)=>{
+              if(!info)return;
+              laborHoursVerified=normalized.hoursVerified;
+              laborDetails={grossBilledLaborHours:originalRows.some(r=>r.kind==='labor'&&r.cents>0&&r.laborMicros<=0)?null:info.laborMicros/1e6,laborCreditAmount:Math.abs(info.laborCents/100),laborReferenceRate:normalized.referenceRate};
+              if(!laborHoursVerified)warnings.push('Labor credit or quantity cannot be reconciled to a verified invoice labor rate. Review labor lines; revenue and materials remain available.');
+            };
             if (ids.length===1&&canonical!.allocationStatus==='single_ticket') {
               // Reuse exact signed line amounts; never read duplicated per-ticket revenue.
               const temp='__tps_unused__';
-              totals=calculateAllocation(rows,[ticketId,temp],Object.fromEntries(rows.map(row=>[row.id,[10000,0]])))[0];
+              const shares=Object.fromEntries(rows.map(row=>[row.id,[10000,0]]));
+              totals=calculateAllocation(rows,[ticketId,temp],shares)[0];
+              assignLaborDetails(calculateAllocation(infoRows,[ticketId,temp],shares)[0]);
               billingStatus='verified';
             } else if(ids.length>1&&canonical!.allocationStatus==='allocated'&&canonical!.allocation?.fingerprint===allocationFingerprint(invoice,ids)&&JSON.stringify(canonical!.allocation?.ticketIds)===JSON.stringify(ids)) {
               // Recalculate from saved shares, not an unchecked cached total.
               totals=calculateAllocation(rows,ids,canonical!.allocation.shares).find(x=>x.ticketId===ticketId)??null;
+              if(totals)assignLaborDetails(calculateAllocation(infoRows,ids,canonical!.allocation.shares).find(x=>x.ticketId===ticketId)??null);
               billingStatus=totals?'verified':'allocation_pending';
             } else billingStatus='allocation_pending';
           } catch { billingStatus='classification_pending'; totals=null; warnings.push('Saved invoice or allocation cannot be reconciled. Review billing data.'); }
@@ -146,11 +174,12 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
     }
     if (callbacks) callbacks.sort((a,b)=>a.id.localeCompare(b.id));
     const financial=readFinancialTotals(totals);
+    if(!laborHoursVerified)financial.netBilledLaborHours=null;
     const noMaterialsConfirmed=resolveNoMaterials(hours.noMaterialsEvidence,expectedSell,financial.billedMaterialRevenue,billingStatus==='verified',targetValid&&typeof target?.noMaterialsConfirmed==='boolean'?target.noMaterialsConfirmed:null);
     const savedCost=costSnap.data();
     const costValid=savedCost?.ticketId===ticketId&&savedCost?.customerId===customerId&&Number.isSafeInteger(savedCost?.costCents)&&savedCost!.costCents>=0;
     const companyMaterialCost=costValid?savedCost!.costCents/100:null;
-    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,actualCrewDurationHours,billingStatus,...financial,equipmentRevenue:billingStatus==='verified'&&totals?totals.otherCents/100:null,companyMaterialCost,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
+    const input:TPSInput={eligibility:noCharge?'no_charge':billed?'billable':closed?'unknown':'not_ready',expectedHours:expectedMinutes!==null&&expectedMinutes>0?expectedMinutes/60:null,estimateConfirmed,actualPrimaryHours:hours.actualPrimaryHours,actualCrewHours:hours.actualCrewHours,actualCrewDurationHours,billingStatus,...financial,...laborDetails,legacyRecoveredTrips:hours.legacyRecoveredTrips,equipmentRevenue:billingStatus==='verified'&&totals?totals.otherCents/100:null,companyMaterialCost,expectedMaterialSell:noMaterialsConfirmed?0:expectedSell,noMaterialsConfirmed,callbacks};
     const result=calculateTPS(input,policy);
     // Require explicit policy approval even when no attributable callbacks exist.
     if (!approved&&result.status==='scored') {result.status='provisional';result.score=null;result.blockers.push('Management must approve scoring settings.');}

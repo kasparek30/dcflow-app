@@ -35,7 +35,7 @@ function SettingsForm({uid}:{uid:string}) {
   const draft:TPSPolicy={callbackPenalty:penalty.trim()?Number(penalty):null,callbackReworkPenalty:reworkPenalty.trim()?Number(reworkPenalty):null};
   const save=async()=>{if(!settings||busy||!approve||!validPolicy(draft)||!note.trim())return;const id=++seq.current;setBusy(true);setError('');setMessage('');try{await request({action:'save_settings',revision:settings.revision,...draft,equipmentItemIds:equipment.split(/[,\s]+/).map(x=>x.trim()).filter(Boolean),note,approve:true},uid);if(seq.current!==id)return;setMessage('Scoring policy saved. Previously saved scores require recalculation.');const s=await request({action:'settings_view'},uid);if(seq.current===id)apply(s);}catch(e){if(seq.current===id)setError(e instanceof Error?e.message:'Unable to save settings.');}finally{if(seq.current===id)setBusy(false);}};
   return <Stack spacing={2}>
-    <Box><Typography variant="h4" fontWeight={700}>TPS Settings</Typography><Typography color="text.secondary">Ticket Performance Score · Version 6.3</Typography></Box>
+    <Box><Typography variant="h4" fontWeight={700}>TPS Settings</Typography><Typography color="text.secondary">Ticket Performance Score · Version 6.4</Typography></Box>
     <Stack direction="row" spacing={1}><Button component={Link} href="/admin">Back to Admin</Button><Button component={Link} href="/admin/tps-reports">TPS Reports</Button></Stack>
     {error&&<Alert severity="error">{error}</Alert>}{message&&<Alert severity="success">{message}</Alert>}
     <Paper variant="outlined" sx={{p:2}}><Stack spacing={2}>
@@ -46,7 +46,7 @@ function SettingsForm({uid}:{uid:string}) {
       {!settings&&!busy&&<Button variant="outlined" onClick={()=>void load()}>Retry settings</Button>}
       {busy&&<Typography color="text.secondary">Loading / saving…</Typography>}
       {settings&&<>
-        <Alert severity={settings.approved?'success':'warning'}>{settings.approved?`Approved by ${settings.approvedByName||'management'} on ${settings.approvedAt||'recorded date'}.`:'Version 6.3 policy not yet approved. Confirm both callback weights.'}</Alert>
+        <Alert severity={settings.approved?'success':'warning'}>{settings.approved?`Approved by ${settings.approvedByName||'management'} on ${settings.approvedAt||'recorded date'}.`:'Version 6.4 policy not yet approved. Confirm both callback weights.'}</Alert>
         <TextField label="Penalty per attributable callback (points)" type="number" value={penalty} onChange={e=>{setPenalty(e.target.value);setApprove(false);}} disabled={busy} helperText="0–20 points per manager-confirmed attributable callback."/>
         <TextField label="Rework penalty per 100% of original duration (points)" type="number" value={reworkPenalty} onChange={e=>{setReworkPenalty(e.target.value);setApprove(false);}} disabled={busy} helperText="0–20 points per 100% rework; 10 means 1 point per 10% of original duration. Uses net timer minutes, not payroll or billed hours."/>
         <Typography variant="h6">QuickBooks equipment classification</Typography>

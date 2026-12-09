@@ -8,6 +8,7 @@ import LogoutButton from "./LogoutButton";
 import GlobalSearch from "./GlobalSearch";
 import MobileQuickCreate from "./MobileQuickCreate";
 import type { AppUser } from "../src/types/app-user";
+import { useAcademyEnrollment } from "./academy/useAcademyEnrollment";
 import { db } from "../src/lib/firebase";
 import {
   collection,
@@ -3011,7 +3012,11 @@ const showWorkload = false;
       : []),
   ];
 
+  const academyEnrollment = useAcademyEnrollment(appUser?.uid, role);
+
   const bottomNav: NavEntry[] = [
+    ...(academyEnrollment.enrolled ? [{ href: "/academy", label: "Academy", icon: <TaskAltRoundedIcon /> }] : []),
+    ...(role === "manager" ? [{ href: "/admin/academy", label: "Academy Management", icon: <TaskAltRoundedIcon /> }] : []),
     ...(showAdmin
       ? [
           {

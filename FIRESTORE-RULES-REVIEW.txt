@@ -1,0 +1,13 @@
+Within match /databases/{database}/documents in your EXISTING rules, add:
+
+    match /academyPrivate/{document=**} {
+      allow read, write: if false;
+    }
+
+IMPORTANT: Firestore allow rules are ORed. This does NOT override a broader
+match granting access (e.g. match /{document=**} allow read,write: if signed in).
+Inspect all overlapping matches and remove/restrict any broad grant affecting
+academyPrivate BEFORE enabling Academy. The server uses Firebase Admin SDK.
+Test that signed-out users, active field users, and managers cannot directly
+read or write the private collection (including nested documents), while the
+authenticated Academy API works. Never overwrite existing rules wholesale.

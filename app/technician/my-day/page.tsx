@@ -58,6 +58,7 @@ import ReceiptLongRoundedIcon from "@mui/icons-material/ReceiptLongRounded";
 import GroupAddRoundedIcon from "@mui/icons-material/GroupAddRounded";
 import PersonRemoveRoundedIcon from "@mui/icons-material/PersonRemoveRounded";
 import AppShell from "../../../components/AppShell";
+import AcademyReminder from "../../../components/academy/AcademyReminder";
 import ProtectedPage from "../../../components/ProtectedPage";
 import { useAuthContext } from "../../../src/context/auth-context";
 import { db } from "../../../src/lib/firebase";
@@ -2616,6 +2617,8 @@ async function handleGeneratePo(item: MyDayItem) {
                 </Box>
               </Stack>
             </Box>
+
+            {myUid && (selectedEmployeeUid === myUid || !selectedEmployeeUid) ? <AcademyReminder /> : null}
 
             {banner ? (
               <Alert severity="info" variant="outlined" sx={{ borderRadius: 4 }}>

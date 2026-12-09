@@ -1,5 +1,5 @@
 /** Phase 3A: pure, versioned TPS engine. No database, browser or Firebase dependencies. */
-export const TPS_ENGINE_VERSION = '6.3' as const;
+export const TPS_ENGINE_VERSION = '6.4' as const;
 export const MATERIAL_TARGET_MARKUP = 0.30;
 export const MATERIAL_MIN_MARKUP = 0.10;
 export const TPS_WEIGHTS = { time: 25, labor: 30, materials: 25, quality: 20 } as const;
@@ -23,7 +23,12 @@ export type TPSInput = {
   /** Net recorded trip timer duration, summed once per completed trip; never employee or billable hours. */
   actualCrewDurationHours: number | null;
   billingStatus: 'verified' | 'missing' | 'allocation_pending' | 'classification_pending';
+  /** Credit-adjusted labor hours at the invoice labor rate(s), not raw signed quantities. */
   netBilledLaborHours: number | null;
+  grossBilledLaborHours?: number | null;
+  laborCreditAmount?: number | null;
+  laborReferenceRate?: number | null;
+  legacyRecoveredTrips?: number;
   netBilledLaborRevenue: number | null;
   expectedMaterialSell: number | null;
   companyMaterialCost: number | null;
@@ -92,7 +97,7 @@ export function calculateTPS(input: TPSInput, policy: TPSPolicy): TPSResult {
     if (!positive(primary) || !consistentHours || !finite(input.netBilledLaborHours) || !finite(input.netBilledLaborRevenue)) add('labor',null,'Verified net billed labor or actual primary hours are missing or inconsistent.');
     else {
       metrics.laborRealization = ratio(input.netBilledLaborHours, primary);
-      add('labor',metrics.laborRealization === null ? null : pointsFor(metrics.laborRealization,30),'Net billed labor hours divided by actual primary hours, capped at 30. Credits reduce net hours.');
+      add('labor',metrics.laborRealization === null ? null : pointsFor(metrics.laborRealization,30),'Credit-adjusted labor-equivalent hours divided by confirmed primary working hours, capped at 30. Pricing credits reduce ticket revenue recovery, not recorded work.');
     }
     const cost=input.companyMaterialCost, billed=input.billedMaterialRevenue;
     if (!nonnegative(cost) || !finite(billed)) add('materials',null,'Company material cost or verified billed material revenue is missing.');
