@@ -1134,7 +1134,20 @@ export default function TechnicianMyDayPage() {
   const [notesError, setNotesError] = useState("");
   const [notesSuccess, setNotesSuccess] = useState("");
 
-  const todayIso = useMemo(() => isoTodayLocal(), []);
+  const [todayIso, setTodayIso] = useState(isoTodayLocal);
+
+  // Keep My Day on the correct date if the app stays open overnight.
+  useEffect(() => {
+    const refreshDate = () => setTodayIso(isoTodayLocal());
+    const timer = window.setInterval(refreshDate, 30_000);
+    window.addEventListener("focus", refreshDate);
+    document.addEventListener("visibilitychange", refreshDate);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshDate);
+      document.removeEventListener("visibilitychange", refreshDate);
+    };
+  }, []);
   const myUid = appUser?.uid || "";
   const myRole = appUser?.role || "";
   const myName = (appUser as any)?.displayName || (appUser as any)?.name || "Me";
@@ -1712,27 +1725,78 @@ return {
     return mapped;
   }, [visibleTrips, ticketById, projectById, followUpByTicketId, showCompleted, myRole, whoUid]);
 
+  // A daily reassignment is a notice for the affected helper/apprentice only.
+  // Do not show a stale notice when the date or signed-in employee changes.
+  const assignedTechUid =
+    !canViewOtherEmployees &&
+    isHelperRole &&
+    whoUid &&
+    override?.active &&
+    override.date === todayIso &&
+    override.helperUid === whoUid
+      ? safeStr(override.assignedTechUid).trim()
+      : "";
+
+  const [overrideTechProfile, setOverrideTechProfile] = useState<{
+    uid: string;
+    displayName: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setOverrideTechProfile(null);
+    if (!assignedTechUid) return;
+
+    // A targeted lookup also works when the technician has no trips today.
+    // The existing employee directory and matching trip names remain fallbacks
+    // if the profile is unavailable to the signed-in employee.
+    return onSnapshot(
+      doc(db, "users", assignedTechUid),
+      (snap) => {
+        const data = snap.data();
+        setOverrideTechProfile({
+          uid: assignedTechUid,
+          displayName: safeStr(data?.displayName).trim() || safeStr(data?.name).trim(),
+        });
+      },
+      () => setOverrideTechProfile(null),
+    );
+  }, [assignedTechUid]);
+
   const banner = useMemo(() => {
-    if (!whoUid) return null;
+    if (!assignedTechUid) return null;
 
-    if (!canViewOtherEmployees && isHelperRole) {
-      if (override?.assignedTechUid) {
-        return {
-          title: "Override active",
-          text: "Today you are reassigned to a different technician.",
-          sub: `Assigned Tech UID: ${override.assignedTechUid}${override.note ? ` • Note: ${override.note}` : ""}`,
-        };
+    const usableName = (value: unknown) => {
+      const name = safeStr(value).trim();
+      return name && name !== assignedTechUid && name.toLowerCase() !== "unnamed"
+        ? name
+        : "";
+    };
+
+    const profileName =
+      overrideTechProfile?.uid === assignedTechUid
+        ? usableName(overrideTechProfile.displayName)
+        : "";
+    const directoryName = usableName(
+      employees.find((employee) => employee.uid === assignedTechUid)?.displayName,
+    );
+    let tripName = "";
+    for (const trip of trips) {
+      if (trip.active === false || trip.date !== todayIso) continue;
+      const crew = trip.crew;
+      if (crew?.primaryTechUid === assignedTechUid) {
+        tripName = usableName(crew.primaryTechName);
+      } else if (crew?.secondaryTechUid === assignedTechUid) {
+        tripName = usableName(crew.secondaryTechName);
       }
-
-      return {
-        title: "Pairing active",
-        text: "Today you are using your normal crew pairing. Overrides apply if set by admin.",
-        sub: "",
-      };
+      if (tripName) break;
     }
 
-    return null;
-  }, [whoUid, isHelperRole, override, canViewOtherEmployees]);
+    return {
+      title: "Crew reassignment",
+      technicianName: profileName || directoryName || tripName,
+      note: safeStr(override?.note).trim(),
+    };
+  }, [assignedTechUid, overrideTechProfile, employees, trips, todayIso, override?.note]);
 
   async function handleStartProjectFromCard(item: MyDayItem) {
     if (String(item.tripType || "").toLowerCase() !== "project") return;
@@ -2621,14 +2685,35 @@ async function handleGeneratePo(item: MyDayItem) {
             {myUid && (selectedEmployeeUid === myUid || !selectedEmployeeUid) ? <AcademyReminder /> : null}
 
             {banner ? (
-              <Alert severity="info" variant="outlined" sx={{ borderRadius: 4 }}>
-                <Typography sx={{ fontWeight: 700 }}>{banner.title}</Typography>
-                <Typography variant="body2" sx={{ mt: 0.5 }}>
-                  {banner.text}
+              <Alert
+                severity="info"
+                variant="outlined"
+                sx={{
+                  borderRadius: 3,
+                  py: 0.25,
+                  bgcolor: alpha(theme.palette.info.main, 0.06),
+                  alignItems: "center",
+                  "& .MuiAlert-message": { minWidth: 0, py: 0.75 },
+                  "& .MuiAlert-icon": { mr: 1.25 },
+                }}
+              >
+                <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
+                  {banner.title}
                 </Typography>
-                {banner.sub ? (
-                  <Typography variant="caption" sx={{ display: "block", mt: 0.5 }}>
-                    {banner.sub}
+                <Typography variant="body2" sx={{ mt: 0.25, overflowWrap: "anywhere" }}>
+                  {banner.technicianName ? (
+                    <>You're working with <strong>{banner.technicianName}</strong> today.</>
+                  ) : (
+                    "Your crew assignment changed for today. Check your trips or contact dispatch to confirm who you're working with."
+                  )}
+                </Typography>
+                {banner.note ? (
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ display: "block", mt: 0.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                  >
+                    Note from the office: {banner.note}
                   </Typography>
                 ) : null}
               </Alert>
