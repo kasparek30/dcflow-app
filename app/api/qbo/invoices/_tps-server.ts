@@ -6,12 +6,13 @@ import { validPolicy, readTripHours, readNetCrewDuration, readFinancialTotals, r
 import { parseEquipmentIds, reviewEquipment } from '../../../../src/lib/tps-equipment';
 import { CALLBACK_DECISIONS } from '../../../../src/lib/tps-callbacks';
 import { getQboCookieValues } from '../_lib';
+import { decideSavedScoreRefresh } from '../../../../src/lib/tps-bulk-refresh';
 type Actor = {uid:string; role:string; name:string};
 const manage = (role:unknown) => role==='admin'||role==='manager';
 const ver = (s:FirebaseFirestore.DocumentSnapshot) => s.updateTime ? `${s.updateTime.seconds}:${s.updateTime.nanoseconds}` : 'missing';
 const revisions = (docs:FirebaseFirestore.DocumentSnapshot[]) => docs.map(d=>({path:d.ref.path,revision:ver(d)})).sort((a,b)=>a.path.localeCompare(b.path));
 const emptyPolicy:TPSPolicy = {callbackPenalty:null,callbackReworkPenalty:null};
-const actions = ['settings_view','save_settings','ticket_view','confirm_targets','save_material_cost','calculate_save'];
+const actions = ['settings_view','save_settings','ticket_view','confirm_targets','save_material_cost','calculate_save','refresh_saved_score'];
 const biller = (role:unknown) => manage(role)||role==='dispatcher'||role==='billing';
 export async function handleTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any) {
   return evaluateTPS(db,actor,body,false);
@@ -54,6 +55,8 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
       tx.set(policyRef,data);tx.create(audit,data);return {ok:true,policyVersion:audit.id};
     }
     if(automatic&&!approved) return {ok:true,skipped:true};
+    const bulk=action==='refresh_saved_score';
+    if(bulk&&(!approved||!policyVersion||body.policyVersion!==policyVersion)) throw new RouteError(409,'Scoring policy changed or is not approved. Start a new report.');
     const ticketRef=db.collection('serviceTickets').doc(ticketId), recordRef=db.collection('ticketBillingRecords').doc(ticketId);
     const targetRef=db.collection('tpsTicketTargets').doc(ticketId), scoreRef=db.collection('tpsScores').doc(ticketId);
     const costRef=db.collection('tpsMaterialCosts').doc(ticketId);
@@ -206,15 +209,21 @@ async function evaluateTPS(db:FirebaseFirestore.Firestore, actor:Actor, body:any
       const data={schemaVersion:1,ticketId,fingerprint:targetFingerprint,estimateConfirmed:body.estimateConfirmed,noMaterialsConfirmed:body.noMaterialsConfirmed,expectedMinutes,expectedSell,note,confirmedAt:new Date().toISOString(),confirmedByUid:actor.uid,confirmedByName:actor.name};
       tx.set(targetRef,data);tx.create(targetRef.collection('history').doc(),data);return {ok:true};
     }
-    if(action==='calculate_save'||automatic) {
+    if(bulk) {
+      // Only previously saved, fully evaluable billable tickets are migrated.
+      // Never overwrite a historical score with a provisional assessment.
+      const bulkStatus=decideSavedScoreRefresh({closed,billed,noCharge,ticketId,customerId,prior,revision,resultStatus:result.status,score:result.score});
+      if(bulkStatus!=='updated') return {ok:true,bulkStatus};
+    }
+    if(action==='calculate_save'||automatic||bulk) {
       if(automatic&&(!approved||!closed||(!billed&&!noCharge))) return {ok:true,skipped:true};
-      if(!automatic&&body.revision!==revision) throw new RouteError(409,'Scoring inputs changed. Reload before saving.');
+      if(!automatic&&!bulk&&body.revision!==revision) throw new RouteError(409,'Scoring inputs changed. Reload before saving.');
       if(!approved) throw new RouteError(409,'Approve TPS settings before saving scores.');
       if(!closed||(!billed&&!noCharge)) throw new RouteError(409,'Only verified closed billing records can be scored.');
       if(prior?.sourceRevision===revision) return {ok:true,unchanged:true,snapshotId:prior.snapshotId};
       const history=scoreRef.collection('history').doc();
-      const data={schemaVersion:1,ticketId,customerId,engineVersion:TPS_ENGINE_VERSION,sourceRevision:revision,sourceRevisions,policyVersion,policy,input,result,warnings,invoiceSyncedAt,calculatedAt:new Date().toISOString(),calculatedByUid:actor.uid,calculatedByName:actor.name,calculationSource:automatic?'billing_event':'manual',snapshotId:history.id};
-      tx.set(scoreRef,data);tx.create(history,data);return {ok:true,snapshotId:history.id};
+      const data={schemaVersion:1,ticketId,customerId,engineVersion:TPS_ENGINE_VERSION,sourceRevision:revision,sourceRevisions,policyVersion,policy,input,result,warnings,invoiceSyncedAt,calculatedAt:new Date().toISOString(),calculatedByUid:actor.uid,calculatedByName:actor.name,calculationSource:bulk?'bulk_refresh':automatic?'billing_event':'manual',snapshotId:history.id};
+      tx.set(scoreRef,data);tx.create(history,data);return bulk?{ok:true,bulkStatus:'updated' as const,snapshotId:history.id}:{ok:true,snapshotId:history.id};
     }
     // Report metadata is derived from the same transaction as the score, not current scheduling assignments.
     const leadNames=new Map<string,string>();let missingLead=false;

@@ -2,7 +2,8 @@ import { MATERIAL_TARGET_MARKUP, type TPSInput, type TPSResult } from './tps-sco
 export type Lead={uid:string;name:string};
 export type ReportRow={ticketId:string;ticketCode:string;firstInvoicedAt:string;issue:string;primaryLeads:Lead[];input:TPSInput|null;result:TPSResult|null;policyVersion:string|null;snapshot:'current'|'stale'|'unsaved'|'unknown';calculatedAt:string|null;invoiceSyncedAt:string|null;error:string|null};
 export type Cursor={date:string;id:string};
-export type ReportPage={ok:true;rows:ReportRow[];next:Cursor|null;scanned:number;policyVersion:string|null;approved:boolean;asOf:string};
+import type { BulkRefreshCounts } from './tps-bulk-refresh';
+export type ReportPage={ok:true;rows:ReportRow[];next:Cursor|null;scanned:number;policyVersion:string|null;approved:boolean;asOf:string;refresh?:BulkRefreshCounts};
 const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
 export function finalScore(r:ReportRow,policyVersion:string|null):number|null {
   const score=r.result?.score;

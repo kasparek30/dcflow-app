@@ -1,0 +1,25 @@
+// Run from project root. Pure unit tests; no network, Firebase or QBO credentials.
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),ts=require('typescript');
+const filename=path.join(__dirname,'../src/lib/tps-bulk-refresh.ts');
+const code=ts.transpileModule(fs.readFileSync(filename,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;
+const m={exports:{}};new Function('module','exports',code)(m,m.exports);
+const {decideSavedScoreRefresh:decide,emptyBulkRefreshCounts:empty,addBulkRefreshCounts:add}=m.exports;
+const base={closed:true,billed:true,noCharge:false,ticketId:'ticket',customerId:'customer',revision:'new',resultStatus:'scored',score:87,prior:{ticketId:'ticket',customerId:'customer',snapshotId:'old-snapshot',sourceRevision:'old',engineVersion:'6.3'}};
+let count=0;const test=(name,fn)=>{fn();console.log('PASS '+name);count++;};
+test('6.3 saved score migrates when 6.4 result is fully verified',()=>assert.equal(decide(base),'updated'));
+test('same revision is idempotent; no duplicate snapshot',()=>assert.equal(decide({...base,prior:{...base.prior,sourceRevision:'new'}}),'current'));
+test('provisional calculation cannot replace prior score',()=>assert.equal(decide({...base,resultStatus:'provisional',score:null}),'review'));
+test('pending calculation cannot replace prior score',()=>assert.equal(decide({...base,resultStatus:'pending',score:null}),'review'));
+test('never-saved billable ticket remains in review workflow',()=>assert.equal(decide({...base,prior:undefined}),'unsaved'));
+test('excluded no-charge record remains excluded',()=>assert.equal(decide({...base,noCharge:true,billed:false,resultStatus:'excluded',score:null}),'excluded'));
+test('reopened or inactive ticket is not migrated',()=>assert.equal(decide({...base,closed:false}),'review'));
+test('unverified billing record is not migrated',()=>assert.equal(decide({...base,billed:false}),'review'));
+test('snapshot belonging to another ticket is not overwritten',()=>assert.equal(decide({...base,prior:{...base.prior,ticketId:'other'}}),'review'));
+test('snapshot belonging to another customer is not overwritten',()=>assert.equal(decide({...base,prior:{...base.prior,customerId:'other'}}),'review'));
+test('missing prior snapshot identity blocks migration',()=>assert.equal(decide({...base,prior:{...base.prior,snapshotId:''}}),'review'));
+test('invalid scores cannot be saved',()=>{for(const score of [null,NaN,Infinity,-1,101])assert.equal(decide({...base,score}),'review')});
+test('zero and 100 are valid final scores',()=>{assert.equal(decide({...base,score:0}),'updated');assert.equal(decide({...base,score:100}),'updated')});
+test('prior provisional snapshot can migrate only when now fully scored',()=>assert.equal(decide({...base,prior:{...base.prior,result:{status:'provisional'}}}),'updated'));
+test('batch counts accumulate without mutation',()=>{const a={...empty(),updated:3,review:1},b={...empty(),updated:4,failed:1,current:2};assert.deepEqual(add(a,b),{updated:7,current:2,review:1,unsaved:0,excluded:0,failed:1});assert.equal(a.updated,3);});
+test('malformed batch counts rejected',()=>{for(const v of [-1,NaN,1.2,undefined])assert.throws(()=>add(empty(),{...empty(),updated:v}));});
+console.log(`${count} TPS bulk refresh tests passed.`);

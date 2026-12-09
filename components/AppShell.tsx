@@ -3081,11 +3081,16 @@ const showWorkload = false;
   const suppressGlobalActiveTripSurface =
     isMobile && pathname.startsWith("/service-tickets/new");
 
+  // Hide trip controls while the mobile menu is open, but keep the
+  // active-trip subscription, elapsed clock and reserved page spacing intact.
+  const hideGlobalActiveTripSurface =
+    suppressGlobalActiveTripSurface || (isMobile && drawerOpen);
+
   useEffect(() => {
-    if (suppressGlobalActiveTripSurface) {
+    if (hideGlobalActiveTripSurface) {
       setActiveTripSheetOpen(false);
     }
-  }, [suppressGlobalActiveTripSurface]);
+  }, [hideGlobalActiveTripSurface]);
 
   const mobileBottomNavValue = useMemo(() => {
     const activeItem = mobilePrimaryNav.find((item) =>
@@ -3262,7 +3267,7 @@ const showWorkload = false;
     isProjectActiveTrip &&
     !quickCreateOpen &&
     !activeTripSheetOpen &&
-    !suppressGlobalActiveTripSurface ? (
+    !hideGlobalActiveTripSurface ? (
       <Paper
         elevation={6}
         onClick={() => setActiveTripSheetOpen(true)}
@@ -3271,7 +3276,7 @@ const showWorkload = false;
           left: 16,
           right: 16,
           bottom: showMobileBottomNav ? MOBILE_BOTTOM_NAV_HEIGHT + 16 : 16,
-          zIndex: 1201,
+          zIndex: theme.zIndex.drawer - 2,
           borderRadius: 3,
           border: `1px solid ${tripAccentBorder}`,
           backgroundColor: theme.palette.background.paper,
@@ -3421,7 +3426,7 @@ const showWorkload = false;
     !isProjectActiveTrip &&
     !quickCreateOpen &&
     !activeTripSheetOpen &&
-    !suppressGlobalActiveTripSurface ? (
+    !hideGlobalActiveTripSurface ? (
       <Paper
         elevation={6}
         onClick={() => setActiveTripSheetOpen(true)}
@@ -3430,7 +3435,7 @@ const showWorkload = false;
           left: 16,
           right: 16,
           bottom: showMobileBottomNav ? MOBILE_BOTTOM_NAV_HEIGHT + 16 : 16,
-          zIndex: 1201,
+          zIndex: theme.zIndex.drawer - 2,
           borderRadius: 3,
           border: `1px solid ${tripAccentBorder}`,
           backgroundColor: theme.palette.background.paper,
@@ -3550,7 +3555,7 @@ const showWorkload = false;
     isMobile &&
     activeTripCard &&
     isProjectActiveTrip &&
-    !suppressGlobalActiveTripSurface ? (
+    !hideGlobalActiveTripSurface ? (
       <SwipeableDrawer
         anchor="bottom"
         open={activeTripSheetOpen}
@@ -3717,7 +3722,7 @@ const showWorkload = false;
     isMobile &&
     activeTripCard &&
     !isProjectActiveTrip &&
-    !suppressGlobalActiveTripSurface ? (
+    !hideGlobalActiveTripSurface ? (
       <SwipeableDrawer
         anchor="bottom"
         open={activeTripSheetOpen}
@@ -3917,14 +3922,14 @@ const showWorkload = false;
   }
 
   const mobileRejectedOverlay =
-    isMobile && showRejectedBanner ? (
+    isMobile && !drawerOpen && showRejectedBanner ? (
       <Box
         sx={{
           position: "fixed",
           left: 12,
           right: 12,
           top: "calc(env(safe-area-inset-top) + 72px)",
-          zIndex: 1202,
+          zIndex: theme.zIndex.drawer - 1,
           pointerEvents: "none",
         }}
       >
@@ -4683,7 +4688,7 @@ const showWorkload = false;
             left: 12,
             right: 12,
             bottom: 12,
-            zIndex: 1200,
+            zIndex: theme.zIndex.drawer - 3,
             borderRadius: 2.5,
             overflow: "hidden",
             border: `1px solid ${alpha("#FFFFFF", 0.08)}`,
