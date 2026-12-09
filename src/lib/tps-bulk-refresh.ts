@@ -1,4 +1,11 @@
 /** Bulk refresh only changes a TPS snapshot, never the underlying records. */
+// This identifier describes the approved policy, not the calculation engine.
+// Change it only when a scoring policy change truly requires management approval.
+export const TPS_POLICY_SCHEMA_VERSION = '6.4';
+export function isCurrentTPSPolicySchema(saved: Record<string,any>|null|undefined, schema=TPS_POLICY_SCHEMA_VERSION):boolean {
+ if(!saved)return false;
+ return saved.policySchemaVersion===schema || (saved.policySchemaVersion===undefined && schema==='6.4' && saved.engineVersion==='6.4');
+}
 export type BulkRefreshStatus='updated'|'current'|'review'|'unsaved'|'excluded';
 export type BulkRefreshCounts=Record<BulkRefreshStatus|'failed',number>;
 export const emptyBulkRefreshCounts=():BulkRefreshCounts=>({updated:0,current:0,review:0,unsaved:0,excluded:0,failed:0});

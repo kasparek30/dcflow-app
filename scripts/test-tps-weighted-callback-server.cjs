@@ -54,4 +54,15 @@ const historyCount=()=>[...data.keys()].filter(k=>k.startsWith('tpsScores/'+tick
 assert.equal(historyCount(),2);assert.equal((await refresh()).bulkStatus,'current');assert.equal(historyCount(),2);console.log('PASS rerun does not duplicate history');
 await assert.rejects(()=>refresh(actor,'different-policy'),e=>e.status===409);await assert.rejects(()=>refresh({...actor,role:'dispatcher'}),e=>e.status===403);assert.equal(historyCount(),2);console.log('PASS policy changes and unauthorized roles cannot refresh');
 const saved=data.get('tpsScores/'+ticket);put('tpsMaterialCosts/'+ticket,{ticketId:ticket,customerId:'customer',costCents:null});assert.equal((await refresh()).bulkStatus,'review');assert.deepEqual(data.get('tpsScores/'+ticket),saved);assert.equal(historyCount(),2);console.log('PASS incomplete recalculation does not overwrite prior score');
+// A compatible approved policy survives engine maintenance; report refresh uses the same verified snapshot writer.
+put('tpsMaterialCosts/'+ticket,{ticketId:ticket,customerId:'customer',costCents:5000});
+put('tpsScores/'+ticket,{...old,policyVersion:'old-policy'});
+const automaticView=await handleTPS(db,actor,{action:'ticket_view',ticketId:ticket,autoRefreshSaved:true,policyVersion:'policy'});
+assert.equal(automaticView.view.previousSnapshot.stale,false);assert.equal(automaticView.view.result.score,100);assert.equal(data.get('tpsScores/'+ticket).calculationSource,'automatic_report_refresh');
+const afterAuto=historyCount();await handleTPS(db,actor,{action:'ticket_view',ticketId:ticket,autoRefreshSaved:true,policyVersion:'policy'});assert.equal(historyCount(),afterAuto);
+await assert.rejects(()=>handleTPS(db,actor,{action:'ticket_view',ticketId:ticket,autoRefreshSaved:true,policyVersion:'wrong'}),e=>e.status===409);
+console.log('PASS automatic report migration is complete, idempotent and policy-checked');
+put('tpsScores/'+ticket,{...old,policyVersion:'old-policy'});
+const {refreshSavedTPSFromScheduler}=load('app/api/qbo/invoices/_tps-server.ts',{'./_billing-shared':{clean,validId,finite,hash,RouteError:class extends Error{constructor(status,message){super(message);this.status=status;}}},'./_allocation-server':{allocationRows:invoice=>invoice.rows},'../../../../src/lib/tps-invoice-allocation':allocation,'../../../../src/lib/tps-bulk-refresh':bulk,'../../../../src/lib/tps-score':score,'../../../../src/lib/tps-source-inputs':inputs,'../../../../src/lib/tps-equipment':{parseEquipmentIds:v=>Array.isArray(v)?v:null,reviewEquipment:()=>({pending:false,unknown:[]})},'../../../../src/lib/tps-callbacks':{CALLBACK_DECISIONS:{original_work:1,product_defect:1,unrelated:1,unsure:1}},'../_lib':{getQboCookieValues:async()=>({realmId})}});
+assert.equal(await refreshSavedTPSFromScheduler(db,ticket,'policy'),'updated');assert.equal(data.get('tpsScores/'+ticket).calculationSource,'scheduled_migration');assert.equal(await refreshSavedTPSFromScheduler(db,ticket,'policy'),'current');console.log('PASS internal scheduled migration is idempotent');
 })().catch(e=>{console.error(e);process.exitCode=1;});

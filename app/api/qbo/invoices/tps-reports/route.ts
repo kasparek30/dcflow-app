@@ -44,7 +44,7 @@ export async function POST(req:Request){
    }
    const base={ticketId:d.id,ticketCode:clean(t.ticketCode)||d.id,firstInvoicedAt:clean(t.firstInvoicedAt),issue:clean(t.issueSummary),primaryLeads:[],input:null,result:null,policyVersion,snapshot:'unknown' as const,calculatedAt:null,invoiceSyncedAt:null,error:null};
    try{
-    const response=await handleTPS(db,actor,{action:'ticket_view',ticketId:d.id});const v=response.view;
+    const response=await handleTPS(db,actor,{action:'ticket_view',ticketId:d.id,autoRefreshSaved:approved,policyVersion});const v=response.view;
     if(!v)throw new Error('Missing score response.');
     if(v.policyVersion!==policyVersion)throw new RouteError(409,'Scoring policy changed. Start a new report.');
     if(!v.reportMeta.active||v.reportMeta.status!=='invoiced'||v.reportMeta.firstInvoicedAt<bounds.start||v.reportMeta.firstInvoicedAt>=bounds.end)continue;

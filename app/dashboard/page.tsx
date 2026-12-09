@@ -3130,7 +3130,7 @@ function DashboardTPSSection({ uid }: { uid: string }) {
   useEffect(() => {
     const controller = new AbortController();
     const signal = controller.signal;
-    setBusy(true); setError(""); setState(null); setShowAll(false);
+    setBusy(true); setError(""); setShowAll(false);
     async function load() {
       const dates = dashboardTPSDates();
       const rows: ReportRow[] = [];
@@ -3139,7 +3139,7 @@ function DashboardTPSSection({ uid }: { uid: string }) {
       let approved = false;
       let asOf = "";
       let pages = 0;
-      // Same bounded report API as the management reporting page. No writes or QBO refreshes.
+      // Same bounded API as TPS Reports; saved complete scores refresh automatically. No QBO refresh.
       const user = auth.currentUser;
       if (!user || user.uid !== uid) throw new Error("Sign in again to load TPS.");
       const ranges=dashboardTPSRanges(dates);
@@ -3172,8 +3172,8 @@ function DashboardTPSSection({ uid }: { uid: string }) {
         asOf = data.asOf; cursor = data.next;
         pages++;
         if(signal.aborted||auth.currentUser?.uid!==uid)return;
-        // Publish the recent KPI when its range is complete; older records cannot alter it.
-        setState({rows:[...rows],policy,approved,recentComplete:rangeIndex>0||!cursor,complete:rangeIndex===ranges.length-1&&!cursor,...dates,asOf});
+        // Publish only when all ranges have completed, so refresh never blanks or mixes averages.
+        if(rangeIndex===ranges.length-1&&!cursor)setState({rows:[...rows],policy,approved,recentComplete:true,complete:true,...dates,asOf});
         } while(cursor);
       }
     }
@@ -3200,8 +3200,8 @@ function DashboardTPSSection({ uid }: { uid: string }) {
           <Typography variant="caption" color="text.secondary">Rolling 30 days (Central Time)</Typography>
           <Button size="small" variant="text" startIcon={<AutorenewRoundedIcon />} disabled={busy} onClick={() => setReload(n => n + 1)}>Refresh</Button>
         </Stack>
-        {busy ? <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2" color="text.secondary">Loading TPS records…</Typography></Stack> : null}
-        {error ? <Alert severity="error" variant="outlined">{error}</Alert> : null}
+        {busy ? <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2" color="text.secondary">{state?"Refreshing TPS — showing last completed report…":"Loading and updating TPS records…"}</Typography></Stack> : null}
+        {error ? <Alert severity="error" variant="outlined">{error}{state?" Last completed report is shown; refresh to retry.":""}</Alert> : null}
         {state && summary ? <>
           {!state.approved ? <Alert severity="warning" variant="outlined">Approve the current scoring policy in <Link href="/admin/tps-settings">TPS Settings</Link>.</Alert> : null}
           {!state.complete ? <Alert severity="warning" variant="outlined">Review queue is not fully loaded. Counts are partial until all pages are loaded. If loading failed, refresh to retry.</Alert> : null}
