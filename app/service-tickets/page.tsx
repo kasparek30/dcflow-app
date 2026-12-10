@@ -1301,11 +1301,12 @@ export default function ServiceTicketsPage() {
                 sx={{
                   display: canManageDispatch ? {xs:"grid",lg:"none"} : "grid",
                   gridTemplateColumns: {
-                    xs: "1fr",
+                    xs: "minmax(0, 1fr)",
                     md: "repeat(2, minmax(0, 1fr))",
                     xl: "repeat(3, minmax(0, 1fr))",
                   },
                   gap: 1.5,
+                  minWidth: 0,
                 }}
               >
                 {filteredTickets.map((ticket) => {
@@ -1339,6 +1340,7 @@ export default function ServiceTicketsPage() {
                       elevation={0}
                       sx={{
                         height: "100%",
+                        minWidth: 0,
                         borderRadius: 1,
                         overflow: "hidden",
                         position: "relative",
@@ -1399,16 +1401,14 @@ export default function ServiceTicketsPage() {
                             },
                           }}
                         >
-                          <Stack spacing={1.5} sx={{ height: "100%" }}>
-                            <Stack
-                              direction="row"
-                              spacing={1.25}
-                              justifyContent="space-between"
-                              alignItems="flex-start"
-                            >
+                          <Stack spacing={1.5} sx={{ height: "100%", minWidth: 0 }}>
+                            {/* Keep identity and badges on separate rows: three chips
+                                must never compete with the customer or issue title. */}
+                            <Stack spacing={1.25} sx={{ minWidth: 0 }}>
                               <Stack
                                 direction="row"
                                 spacing={1.25}
+                                alignItems="flex-start"
                                 sx={{
                                   minWidth: 0,
                                   flex: 1,
@@ -1450,6 +1450,8 @@ export default function ServiceTicketsPage() {
                                       fontWeight: 800,
                                       lineHeight: 1.2,
                                       letterSpacing: "-0.01em",
+                                      overflowWrap: "anywhere",
+                                      whiteSpace: "normal",
                                     }}
                                   >
                                     {ticket.issueSummary || "Service Ticket"}
@@ -1459,9 +1461,8 @@ export default function ServiceTicketsPage() {
                                     sx={{
                                       mt: 0.45,
                                       color: "text.secondary",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
+                                      overflowWrap: "anywhere",
+                                      whiteSpace: "normal",
                                     }}
                                   >
                                     {ticket.customerDisplayName || "—"}
@@ -1473,9 +1474,20 @@ export default function ServiceTicketsPage() {
                                 spacing={0.75}
                                 flexWrap="wrap"
                                 useFlexGap
-                                justifyContent="flex-end"
+                                justifyContent="flex-start"
+                                alignItems="center"
+                                sx={{
+                                  minWidth: 0,
+                                  width: "100%",
+                                  "& .MuiChip-root": { maxWidth: "100%", height: "auto", minHeight: 24 },
+                                  "& .MuiChip-label": { whiteSpace: "normal", overflowWrap: "anywhere", py: 0.25 },
+                                }}
                               >
-                                {(canManageDispatch||!!ticket.priority)&&<Chip size="small" label={priorityInfo(ticket.priority).label} sx={{color:priorityInfo(ticket.priority).color}}/>}
+                                {(canManageDispatch || !!ticket.priority) && (
+                                  <Chip size="small" label={priorityInfo(ticket.priority).label}
+                                    sx={{ borderRadius: 1.5, fontWeight: 800, color: priorityInfo(ticket.priority).color,
+                                      bgcolor: alpha(priorityInfo(ticket.priority).color, 0.12) }} />
+                                )}
                                 {ageInfo ? (
                                   <Chip
                                     size="small"
@@ -1524,9 +1536,9 @@ export default function ServiceTicketsPage() {
                                   variant="body2"
                                   sx={{
                                     color: "text.secondary",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
+                                    minWidth: 0,
+                                    overflowWrap: "anywhere",
+                                    whiteSpace: "normal",
                                   }}
                                 >
                                   {ticket.serviceAddressLine1 || "—"}
@@ -1537,9 +1549,9 @@ export default function ServiceTicketsPage() {
                                 sx={{
                                   pl: 3,
                                   color: "text.secondary",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
+                                  minWidth: 0,
+                                  overflowWrap: "anywhere",
+                                  whiteSpace: "normal",
                                 }}
                               >
                                 {ticket.serviceCity || "—"},{" "}
@@ -1612,9 +1624,9 @@ export default function ServiceTicketsPage() {
                                   variant="body2"
                                   color="text.secondary"
                                   sx={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
+                                    minWidth: 0,
+                                    overflowWrap: "anywhere",
+                                    whiteSpace: "normal",
                                   }}
                                 >
                                   Assigned To:{" "}
