@@ -132,6 +132,12 @@ import type {
   ServiceTicket,
   ServiceTicketStatus,
 } from "../../../src/types/service-ticket";
+import { priorityInfo, normalizePriority } from "../../../src/lib/service-ticket-priority";
+import useRememberedExpansion from "../../../src/lib/use-remembered-expansion";
+import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
+import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
+import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
+import TicketDispatchPanel from "../../../components/service-tickets/TicketDispatchPanel";
 import ServiceTicketLocationCard from "../../../components/service-tickets/ServiceTicketLocationCard";
 import TicketPerformanceCard from "../../../components/service-tickets/TicketPerformanceCard";
 
@@ -654,13 +660,6 @@ function normalizeRole(role?: string | null) {
 
 function safeStr(x: unknown) {
   return String(x ?? "").trim();
-}
-
-function middleTruncate(value: unknown, front = 8, back = 5) {
-  const text = safeStr(value);
-  if (!text) return "";
-  if (text.length <= front + back + 1) return text;
-  return `${text.slice(0, front)}…${text.slice(-back)}`;
 }
 
 function getAttachmentFileType(
@@ -2292,8 +2291,8 @@ function knownCreatorName(value?: string | null): string {
 }
 
 function isTicketCreationActivity(entry: ServiceTicketActivityEntry) {
-  return ["service_ticket_created", "created_from_completed_service_ticket"].includes(safeStr(entry.type).toLowerCase()) ||
-    safeStr(entry.title).toLowerCase() === "ticket created";
+  return ["service_ticket_created", "created_from_completed_service_ticket", "ticket_created"].includes(safeStr(entry.type).toLowerCase()) ||
+    ["ticket created", "service ticket created"].includes(safeStr(entry.title).toLowerCase());
 }
 
 function resolveTicketCreator(
@@ -2304,20 +2303,19 @@ function resolveTicketCreator(
   const eventUid = safeStr(entry?.createdByUid);
   const ticketUid = safeStr(ticket?.createdByUid);
   const requesterUid = safeStr(ticket?.requestedByUid);
-  // Prefer the creation event and never borrow a name from a conflicting UID.
-  const uid = eventUid || ticketUid || requesterUid;
-  const ticketMatches = !uid || !ticketUid || ticketUid === uid;
-  const requesterMatches = !uid || !requesterUid || requesterUid === uid;
-  const name = knownCreatorName(entry?.createdByName) ||
-    (ticketMatches ? knownCreatorName(ticket?.createdByName) : "") ||
+  const uid = ticketUid || eventUid || requesterUid;
+  const eventMatches = !eventUid || !uid || eventUid === uid;
+  const requesterMatches = !requesterUid || !uid || requesterUid === uid;
+  const name = knownCreatorName(ticket?.createdByName) ||
+    (eventMatches ? knownCreatorName(entry?.createdByName) : "") ||
     (uid ? knownCreatorName(names[uid]) : "") ||
     (requesterMatches ? knownCreatorName(ticket?.requestedByName) : "");
-  const role = safeStr(entry?.createdByRole) ||
-    (ticketMatches ? safeStr(ticket?.createdByRole) : "") ||
+  const role = safeStr(ticket?.createdByRole) ||
+    (eventMatches ? safeStr(entry?.createdByRole) : "") ||
     (requesterMatches ? safeStr(ticket?.requestedByRole) : "");
   return {
     createdByUid: uid || null,
-    createdByName: name || (uid ? `Unknown user (${uid})` : "Unknown creator"),
+    createdByName: name || "Creator not recorded",
     createdByRole: role || null,
   };
 }
@@ -2714,6 +2712,26 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     ServiceTicketActivityEntry[]
   >([]);
   const [activityFilter, setActivityFilter] = useState("all");
+  const [auditExpanded, setAuditExpanded] = useRememberedExpansion(myUid, "ticket-audit");
+  const [liveAudit, setLiveAudit] = useState<{id:string; priority:ServiceTicket["priority"]; updatedAt?:string; updatedByUid?:string|null; updatedByName?:string|null; updatedByRole?:string|null} | null>(null);
+  const [liveDispatchActivity, setLiveDispatchActivity] = useState<{id:string; entries:ServiceTicketActivityEntry[]} | null>(null);
+  useEffect(() => {
+    if (!ticketId || !authUser?.uid) return;
+    return onSnapshot(doc(db, "serviceTickets", ticketId), snap => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      setLiveAudit({id:snap.id, priority:normalizePriority(d.priority), updatedAt:normalizeDateLike(d.updatedAt) || undefined, updatedByUid:d.updatedByUid || null, updatedByName:d.updatedByName || null, updatedByRole:d.updatedByRole || null});
+    }, e => console.warn("[DCFlow] Ticket audit live update unavailable", e));
+  }, [ticketId, authUser?.uid]);
+  useEffect(() => {
+    if (!ticketId || !authUser?.uid) return;
+    return onSnapshot(query(collection(db,"serviceTickets",ticketId,"activity"), where("type","==","service_priority_changed")), snap => {
+      setLiveDispatchActivity({id:ticketId,entries:snap.docs.map(ds => {const d=ds.data();return {id:ds.id,type:d.type,title:d.title,description:d.description ?? null,details:Array.isArray(d.details)?d.details:[],createdAt:normalizeDateLike(d.createdAt)||undefined,createdByUid:d.createdByUid??null,createdByName:d.createdByName??null,createdByRole:d.createdByRole??null};})});
+    }, e => console.warn("[DCFlow] Dispatch activity live update unavailable", e));
+  }, [ticketId, authUser?.uid]);
+  const currentAudit = liveAudit?.id === ticketId ? liveAudit : null;
+  const currentPriority = currentAudit ? currentAudit.priority : ticket?.priority;
+  const lastAudit = currentAudit && (Date.parse(currentAudit.updatedAt || "") || 0) >= (Date.parse(ticket?.updatedAt || "") || 0) ? currentAudit : ticket;
   const [userNameByUid, setUserNameByUid] = useState<Record<string, string>>(
     {},
   );
@@ -3085,6 +3103,9 @@ export default function ServiceTicketDetailPage({ params }: Props) {
           id: ticketSnap.id,
           customerId: d.customerId ?? "",
           customerDisplayName: d.customerDisplayName ?? "",
+          ticketCode: typeof d.ticketCode === "string" ? d.ticketCode : undefined,
+          ticketNumber: typeof d.ticketNumber === "number" ? d.ticketNumber : undefined,
+          priority: normalizePriority(d.priority),
           serviceAddressId: d.serviceAddressId ?? null,
           requestedByUid: d.requestedByUid ?? null,
           requestedByName: d.requestedByName ?? null,
@@ -3184,10 +3205,16 @@ export default function ServiceTicketDetailPage({ params }: Props) {
             const user = ds.data() as any;
             return [
               String(user.uid ?? ds.id),
-              String(user.displayName || user.email || "").trim(),
+              knownCreatorName(user.displayName) || knownCreatorName(user.email),
             ] as const;
           }),
         );
+        // Some older user documents used the document ID rather than the uid field.
+        for (const ds of usersSnap.docs) {
+          const data = ds.data();
+          const name = knownCreatorName(data.displayName) || knownCreatorName(data.email);
+          if (name && !knownCreatorName(loadedUserNameByUid.get(ds.id))) loadedUserNameByUid.set(ds.id, name);
+        }
         for (const ds of profilesSnap.docs) {
           const profile = ds.data();
           const uid = safeStr(profile.userUid);
@@ -4928,12 +4955,14 @@ export default function ServiceTicketDetailPage({ params }: Props) {
     return resolveTicketCreator(ticket, creationEntry, userNameByUid);
   }, [ticket, activityEntries, userNameByUid]);
 
-  const activityEntriesForDisplay = useMemo(() => {
+  const allActivityEntriesForDisplay = useMemo(() => {
     const hasCreatedEntry = activityEntries.some(isTicketCreationActivity);
-    const resolvedActivityEntries = activityEntries.map((entry) =>
+    const merged = new Map(activityEntries.map(entry => [entry.id,entry]));
+    if(liveDispatchActivity?.id === ticketId) for(const entry of liveDispatchActivity.entries) merged.set(entry.id,entry);
+    const resolvedActivityEntries = Array.from(merged.values()).map((entry) =>
       isTicketCreationActivity(entry)
         ? { ...entry, ...resolveTicketCreator(ticket, entry, userNameByUid) }
-        : entry,
+        : { ...entry, createdByName: knownCreatorName(entry.createdByName) || (entry.createdByUid ? knownCreatorName(userNameByUid[entry.createdByUid]) : "") || entry.createdByName },
     );
 
     const syntheticCreatedEntry: ServiceTicketActivityEntry | null =
@@ -4956,10 +4985,6 @@ export default function ServiceTicketDetailPage({ params }: Props) {
       : [...resolvedActivityEntries, ...syntheticTripEntries];
 
     return entries
-      .filter((entry) => {
-        if (activityFilter === "all") return true;
-        return getActivityCategory(entry.type) === activityFilter;
-      })
       .sort((a, b) => {
         const bTime = Date.parse(String(b.createdAt || ""));
         const aTime = Date.parse(String(a.createdAt || ""));
@@ -4968,7 +4993,8 @@ export default function ServiceTicketDetailPage({ params }: Props) {
           (Number.isFinite(aTime) ? aTime : 0)
         );
       });
-  }, [activityEntries, activityFilter, ticket, trips, userNameByUid, ticketCreator]);
+  }, [activityEntries, liveDispatchActivity, ticketId, ticket, trips, userNameByUid, ticketCreator]);
+  const activityEntriesForDisplay = useMemo(() => allActivityEntriesForDisplay.filter(entry => activityFilter === "all" || getActivityCategory(entry.type) === activityFilter), [allActivityEntriesForDisplay,activityFilter]);
 
   useEffect(() => {
     if (!ticket?.id || trips.length === 0) return;
@@ -9297,23 +9323,6 @@ async function handleStartTrip(trip: TripDoc) {
             ) : null}
           </Alert>
         ) : null}
-        {!loading && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
-          <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
-            <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ xs: "stretch", sm: "center" }} justifyContent="space-between">
-              <Box><Typography fontWeight={700}>Callback Management</Typography><Typography variant="body2" color="text.secondary">Review linked no-charge callbacks, attribution and recorded costs. Management only.</Typography></Box>
-              <Button variant="outlined" disabled={callbackBusy} onClick={() => loadCallbackReview(ticket.id)}>Review Callbacks</Button>
-            </Stack>
-          </Paper>
-        ) : null}
-        {!authLoading && !loading && !error && authUser?.uid && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
-          <TicketPerformanceCard
-            key={JSON.stringify([authUser.uid, ticket.id, ticket.status, ticket.updatedAt, ticket.estimatedDurationMinutes, ticket.billing?.updatedAt, ticket.billing?.qboSyncedAt, billingSaving, allocationBusy, callbackBusy, ticketEditSaving, trips.map(t => [t.id,t.updatedAt,t.status])])}
-            uid={authUser.uid}
-            ticketId={ticket.id}
-            invoiced={ticket.status === "invoiced" && ticket.billing?.status === "invoiced"}
-            sourceBusy={billingSaving || allocationBusy || callbackBusy || ticketEditSaving}
-          />
-        ) : null}
         {loading ? (
           <Alert severity="info">Loading service ticket…</Alert>
         ) : null}
@@ -9878,6 +9887,7 @@ async function handleStartTrip(trip: TripDoc) {
                     color={getTicketTone(ticket.status)}
                     size="small"
                   />
+                  {currentPriority && <Chip size="small" variant="outlined" label={priorityInfo(currentPriority).label} sx={{color:priorityInfo(currentPriority).color,borderColor:priorityInfo(currentPriority).color,fontWeight:700}} />}
                 </Stack>
 
                 {!isFieldUser ? (
@@ -9891,27 +9901,11 @@ async function handleStartTrip(trip: TripDoc) {
                       overflow: "hidden",
                     }}
                   >
-                    <Chip
-                      title={ticketId}
-                      aria-label={`Ticket ID ${ticketId}`}
-                      label={`Ticket ID: ${
-                        isMobile ? middleTruncate(ticketId, 8, 5) : ticketId
-                      }`}
-                      variant="outlined"
-                      sx={{
-                        maxWidth: { xs: "calc(100vw - 94px)", sm: 420 },
-                        minWidth: 0,
-                        "& .MuiChip-label": {
-                          display: "block",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        },
-                      }}
-                    />
+                    {(ticket.ticketCode || ticket.ticketNumber) ? <Typography variant="body2" color="text.secondary" fontWeight={700}>{ticket.ticketCode || `#${ticket.ticketNumber}`}</Typography> : null}
+                    <Typography variant="caption" color="text.secondary">{["new","follow_up","scheduled","in_progress"].includes(ticket.status) && ticket.createdAt && Number.isFinite(Date.parse(ticket.createdAt)) ? `Open ${Math.max(0, Math.round((Date.UTC(new Date().getFullYear(),new Date().getMonth(),new Date().getDate())-Date.UTC(new Date(ticket.createdAt).getFullYear(),new Date(ticket.createdAt).getMonth(),new Date(ticket.createdAt).getDate()))/86400000))} days · ` : ""}Est. {ticket.estimatedDurationMinutes/60} hrs</Typography>
                     <IconButton
                       size="small"
-                      aria-label="Copy service ticket ID"
+                      aria-label="Copy internal service ticket ID" title="Copy internal ticket ID"
                       onClick={() =>
                         navigator.clipboard
                           .writeText(ticketId)
@@ -10142,6 +10136,10 @@ async function handleStartTrip(trip: TripDoc) {
                     </Stack>
                   )}
                 </Section>
+
+                {canDispatch ? (
+                  <TicketDispatchPanel key={ticket.id} ticketId={ticket.id} variant="detail" />
+                ) : null}
 
                 <Box id="service-ticket-attachments">
                   <Section
@@ -11510,7 +11508,7 @@ async function handleStartTrip(trip: TripDoc) {
                         onClick={() => router.push(`/material-orders/new?serviceTicketId=${encodeURIComponent(ticket.id)}`)}
                         sx={{ alignSelf: "flex-start", borderRadius: 2, minHeight: 44, fontWeight: 800 }}
                       >
-                        Order Materials for This Ticket
+                        Order Materials
                       </Button>
                     )}
                     {linkedMaterialOrders.length > 0 && (
@@ -11535,15 +11533,7 @@ async function handleStartTrip(trip: TripDoc) {
                       alignItems={{ xs: "stretch", sm: "center" }}
                       justifyContent="space-between"
                     >
-                      <Alert
-                        severity="info"
-                        variant="outlined"
-                        sx={{ flex: 1 }}
-                      >
-                        PO codes are stored here as the permanent ticket record.
-                        Future email invoice matching will attach supplier PDFs
-                        and parsed material line items to these PO records.
-                      </Alert>
+                      <Typography variant="body2" color="text.secondary">{purchaseOrders.length} purchase order{purchaseOrders.length === 1 ? "" : "s"}</Typography>
 
                       <Button
                         type="button"
@@ -11563,20 +11553,14 @@ async function handleStartTrip(trip: TripDoc) {
                     </Stack>
 
                     {!eligibleTripForPo && !isInvoicedTicket ? (
-                      <Alert severity="warning" variant="outlined">
-                        Add or open a scheduled/in-progress trip before
-                        generating a PO for this ticket.
-                      </Alert>
+                      <Typography variant="caption" color="text.secondary">Schedule or open a trip to generate a PO number.</Typography>
                     ) : null}
 
                     {poError ? <Alert severity="error">{poError}</Alert> : null}
                     {poOk ? <Alert severity="success">{poOk}</Alert> : null}
 
                     {purchaseOrders.length === 0 ? (
-                      <Typography variant="body2" color="text.secondary">
-                        No PO codes have been generated for this service ticket
-                        yet.
-                      </Typography>
+                      null
                     ) : (
                       <Stack spacing={1.25}>
                         {purchaseOrders.map((po) => {
@@ -11945,10 +11929,7 @@ async function handleStartTrip(trip: TripDoc) {
 
                   {!ticket.billing ? (
                     <Stack spacing={1.5}>
-                      <Alert severity="info" variant="outlined">
-                        No billing packet yet. It appears after a trip is
-                        completed as <strong>Resolved — Ready to Bill</strong>.
-                      </Alert>
+                      <Typography variant="body2" color="text.secondary">Not ready to bill — complete a trip as Resolved to create the billing packet.</Typography>
 
                       {canBill ? (
                         <Stack
@@ -12224,11 +12205,29 @@ async function handleStartTrip(trip: TripDoc) {
                   )}
                 </Section>
 
+        {!loading && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
+          <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ xs: "stretch", sm: "center" }} justifyContent="space-between">
+              <Box><Typography fontWeight={700}>Callback Management</Typography><Typography variant="body2" color="text.secondary">Review linked no-charge callbacks, attribution and recorded costs. Management only.</Typography></Box>
+              <Button variant="outlined" disabled={callbackBusy} onClick={() => loadCallbackReview(ticket.id)}>Review Callbacks</Button>
+            </Stack>
+          </Paper>
+        ) : null}
+        {!authLoading && !loading && !error && authUser?.uid && ticket && ticket.active !== false && ["completed", "invoiced"].includes(ticket.status) && ["admin", "manager"].includes(String(appUser?.role || "")) ? (
+          <TicketPerformanceCard
+            key={JSON.stringify([authUser.uid, ticket.id, ticket.status, ticket.updatedAt, ticket.estimatedDurationMinutes, ticket.billing?.updatedAt, ticket.billing?.qboSyncedAt, billingSaving, allocationBusy, callbackBusy, ticketEditSaving, trips.map(t => [t.id,t.updatedAt,t.status])])}
+            uid={authUser.uid}
+            ticketId={ticket.id}
+            invoiced={ticket.status === "invoiced" && ticket.billing?.status === "invoiced"}
+            sourceBusy={billingSaving || allocationBusy || callbackBusy || ticketEditSaving}
+          />
+        ) : null}
                 <Section
-                  title="Ticket Audit Summary"
-                  icon={<BuildRoundedIcon color="primary" />}
+                  title="Ticket Audit & History"
+                  icon={<HistoryRoundedIcon color="primary" />}
+                  action={<IconButton aria-label={auditExpanded ? "Collapse ticket audit" : "Expand ticket audit"} aria-expanded={auditExpanded} onClick={()=>setAuditExpanded(!auditExpanded)}>{auditExpanded?<ExpandLessRoundedIcon/>:<ExpandMoreRoundedIcon/>}</IconButton>}
                 >
-                  <Stack spacing={1.5}>
+                  {!auditExpanded ? <Stack spacing={.5}><Typography variant="body2" fontWeight={700}>Created by: {ticketCreator.createdByName}</Typography><Typography variant="caption" color="text.secondary">Created {formatActivityDate(ticket.createdAt)} · {allActivityEntriesForDisplay.length} events</Typography></Stack> : <Stack spacing={1.5}>
                     <Paper
                       variant="outlined"
                       sx={{
@@ -12318,17 +12317,14 @@ async function handleStartTrip(trip: TripDoc) {
                               fontWeight={800}
                               sx={{ overflowWrap: "anywhere" }}
                             >
-                              {ticket.updatedByName ||
-                                (ticket.updatedByUid
-                                  ? middleTruncate(ticket.updatedByUid)
-                                  : "—")}
+                              {knownCreatorName(lastAudit?.updatedByName) || (lastAudit?.updatedByUid ? knownCreatorName(userNameByUid[lastAudit.updatedByUid]) : "") || "Not recorded"}
                             </Typography>
-                            {ticket.updatedByRole ? (
+                            {lastAudit?.updatedByRole ? (
                               <Typography
                                 variant="caption"
                                 color="text.secondary"
                               >
-                                {ticket.updatedByRole}
+                                {lastAudit?.updatedByRole}
                               </Typography>
                             ) : null}
                           </Box>
@@ -12342,7 +12338,7 @@ async function handleStartTrip(trip: TripDoc) {
                               Updated At
                             </Typography>
                             <Typography variant="body2" fontWeight={800}>
-                              {formatActivityDate(ticket.updatedAt)}
+                              {formatActivityDate(lastAudit?.updatedAt)}
                             </Typography>
                           </Box>
                         </Stack>
@@ -12573,7 +12569,7 @@ async function handleStartTrip(trip: TripDoc) {
                         })}
                       </Stack>
                     )}
-                  </Stack>
+                  </Stack>}
                 </Section>
               </Stack>
             </Box>

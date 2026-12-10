@@ -65,6 +65,8 @@ import { useAuthContext } from "../../../src/context/auth-context";
 import { auth, db } from "../../../src/lib/firebase";
 import { reserveNextServiceTicketNumber } from "../../../src/lib/purchase-orders";
 import { normalizeCompanyHoliday } from "../../../src/lib/trip-availability";
+import { PRIORITIES } from "../../../src/lib/service-ticket-priority";
+import type { ServiceTicketPriority } from "../../../src/types/service-ticket";
 import type { ServiceAddress } from "../../../src/types/customer";
 
 type ServiceAddressSource =
@@ -1035,6 +1037,7 @@ export default function NewServiceTicketPage() {
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [selectedServiceAddressId, setSelectedServiceAddressId] = useState("");
 
+  const [priority, setPriority] = useState<ServiceTicketPriority | "">("");
   const [issueSummary, setIssueSummary] = useState("");
   const [issueDetails, setIssueDetails] = useState("");
   const [status, setStatus] = useState<TicketStatus>("new");
@@ -2016,6 +2019,7 @@ export default function NewServiceTicketPage() {
       return;
     }
 
+    if (canDispatch && !priority) { setError("Select a service priority."); return; }
     const hours = Number(estimatedDurationHours);
 
     if (!Number.isFinite(hours) || hours < 1) {
@@ -2169,6 +2173,7 @@ export default function NewServiceTicketPage() {
         issueSummary: issueSummary.trim(),
         issueDetails: issueDetails.trim() || null,
 
+        priority: canDispatch ? priority : null,
         status: nextTicketStatus,
         estimatedDurationMinutes,
 
@@ -3071,6 +3076,12 @@ export default function NewServiceTicketPage() {
                             placeholder="Ex: Water heater not heating"
                           />
 
+                          {canDispatch && <TextField select required fullWidth label="Service priority" value={priority}
+                            onChange={(e) => setPriority(e.target.value as ServiceTicketPriority | "")}
+                            helperText="Internal urgency only; not a promise of arrival time.">
+                            <MenuItem value="" disabled>Select priority</MenuItem>
+                            {PRIORITIES.map(p => <MenuItem key={p.value} value={p.value}>{p.label} — {p.description}</MenuItem>)}
+                          </TextField>}
                           <TextField
                             label="Issue details"
                             value={issueDetails}

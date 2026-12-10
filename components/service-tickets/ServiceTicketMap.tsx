@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { PRIORITIES, priorityInfo, priorityRank } from "../../src/lib/service-ticket-priority";
+import type { ServiceTicketPriority } from "../../src/types/service-ticket";
 import { Alert, Box, Button, Chip, CircularProgress, Divider, Stack, Typography, TextField, MenuItem, FormControlLabel, Checkbox } from "@mui/material";
 
 export type TicketPin = {
@@ -15,6 +17,7 @@ export type TicketPin = {
   serviceState: string;
   servicePostalCode: string;
   preferredCustomer: boolean;
+  priority?: ServiceTicketPriority | null;
   estimatedDurationMinutes: number;
   assignedTechnicianName: string;
   ageDays?: number | null;
@@ -40,8 +43,9 @@ const GOOGLE_KEY =
   process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY || "";
 
 let mapsLoadPromise: Promise<any> | null = null;
-function loadGoogleMaps(): Promise<any> {
+export function loadGoogleMaps(): Promise<any> {
   const browser = window as MapWindow;
+  if (!GOOGLE_KEY && !browser.google?.maps?.Geocoder) return Promise.reject(new Error("Google Maps API key is missing."));
   if (browser.google?.maps?.Geocoder) return Promise.resolve(browser.google.maps);
   if (mapsLoadPromise) return mapsLoadPromise;
   mapsLoadPromise = new Promise((resolve, reject) => {
@@ -134,8 +138,8 @@ function isScheduled(ticket: TicketPin) {
 
 const MAP_STATUSES = ["new", "in_progress", "follow_up", "scheduled"] as const;
 type MapStatus = typeof MAP_STATUSES[number];
-type MapFilters = { statuses: MapStatus[]; range: string; technician: string; aging: string; preferred: boolean; search: string };
-const DEFAULT_FILTERS: MapFilters = { statuses: [...MAP_STATUSES], range: "7", technician: "", aging: "all", preferred: false, search: "" };
+type MapFilters = { statuses: MapStatus[]; range: string; technician: string; aging: string; preferred: boolean; search: string; priority: string };
+const DEFAULT_FILTERS: MapFilters = { statuses: [...MAP_STATUSES], range: "7", technician: "", aging: "all", preferred: false, search: "", priority: "all" };
 const STORAGE_KEY = "dcflow.serviceTicketMap.filters.v1";
 function localDate(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,"0")}-${String(date.getDate()).padStart(2,"0")}`;
@@ -153,6 +157,7 @@ function readFilters(): MapFilters {
       technician: typeof raw.technician === "string" ? raw.technician : "",
       aging: ["all","7","14"].includes(raw.aging) ? raw.aging : "all",
       preferred: raw.preferred === true,
+      priority: ["all","unclassified","p1","p2","p3","p4"].includes(raw.priority)?raw.priority:"all",
       search: "",
     };
   } catch { return DEFAULT_FILTERS; }
@@ -188,6 +193,7 @@ export default function ServiceTicketMap({ tickets }: Props) {
     return tickets.filter(ticket => {
       if (!filters.statuses.includes(ticket.status as MapStatus)) return false;
       if (filters.preferred && !ticket.preferredCustomer) return false;
+      if (filters.priority!=="all" && (filters.priority==="unclassified"?!!ticket.priority:ticket.priority!==filters.priority)) return false;
       if (filters.aging !== "all" && (ticket.ageDays == null || ticket.ageDays < Number(filters.aging))) return false;
       if (filters.technician === "__unassigned" && crewFor(ticket).length) return false;
       if (filters.technician && filters.technician !== "__unassigned" && !crewFor(ticket).includes(filters.technician)) return false;
@@ -306,7 +312,7 @@ export default function ServiceTicketMap({ tickets }: Props) {
           }
           located.push({ address: group.address, tickets: group.tickets, coords });
           const sorted = [...group.tickets].sort((a, b) =>
-            ["follow_up", "new", "scheduled", "in_progress"].indexOf(a.status.toLowerCase()) -
+            priorityRank(a.priority)-priorityRank(b.priority) || ["follow_up", "new", "scheduled", "in_progress"].indexOf(a.status.toLowerCase()) -
             ["follow_up", "new", "scheduled", "in_progress"].indexOf(b.status.toLowerCase())
           );
           const marker = new maps.Marker({
@@ -316,7 +322,7 @@ export default function ServiceTicketMap({ tickets }: Props) {
             icon: {
               path: maps.SymbolPath.CIRCLE, scale: group.tickets.length > 1 ? 15 : 11,
               fillColor: statusColor(sorted[0]?.status || "new"), fillOpacity: 1,
-              strokeColor: group.tickets.some(t => (t.ageDays ?? 0) >= 14) ? "#ef4444" : group.tickets.some(t => (t.ageDays ?? 0) >= 7) ? "#f59e0b" : "#ffffff", strokeWeight: 3,
+              strokeColor: group.tickets.some(t=>t.priority==="p1") ? "#ef4444" : group.tickets.some(t=>t.priority==="p2") ? "#fb923c" : group.tickets.some(t => (t.ageDays ?? 0) >= 14) ? "#ef4444" : group.tickets.some(t => (t.ageDays ?? 0) >= 7) ? "#f59e0b" : "#ffffff", strokeWeight: 3,
             },
           });
           marker.addListener("click", () => {
@@ -327,7 +333,7 @@ export default function ServiceTicketMap({ tickets }: Props) {
               return `<div style="border-top:1px solid #e5e7eb;padding:9px 0;line-height:1.5">
                 <div><strong>${escapeHtml(ticket.issueSummary || "Service Ticket")}</strong>${ticket.preferredCustomer ? ' <span title="Preferred customer">★</span>' : ""}</div>
                 <div style="font-size:13px">${escapeHtml(ticket.customerDisplayName)}</div>
-                <div style="font-size:12px;color:#475569">${escapeHtml(statusLabel(ticket.status))}${ticket.ageDays != null ? ` · Open ${escapeHtml(ticket.ageDays)} day(s)` : ""} · ${ticket.estimatedDurationMinutes ? `${escapeHtml((ticket.estimatedDurationMinutes / 60).toFixed(1))} hrs` : "Duration not set"}</div>
+                <div style="font-size:12px;color:#475569">${escapeHtml(statusLabel(ticket.status))} · ${escapeHtml(priorityInfo(ticket.priority).label)}${ticket.ageDays != null ? ` · Open ${escapeHtml(ticket.ageDays)} day(s)` : ""} · ${ticket.estimatedDurationMinutes ? `${escapeHtml((ticket.estimatedDurationMinutes / 60).toFixed(1))} hrs` : "Duration not set"}</div>
                 ${trip ? `<div style="font-size:12px;margin-top:5px"><b>Trip:</b> ${escapeHtml(formatDate(trip.date))}<br />${escapeHtml(tripTimeLabel(trip))}<br /><b>Crew:</b> ${escapeHtml(trip.crewNames.join(", ") || ticket.assignedTechnicianName || "Not assigned")}</div>` : ticket.status === "scheduled" ? '<div style="font-size:12px;color:#b45309">Active trip details unavailable</div>' : ""}
                 <div style="display:flex;gap:12px;align-items:center;margin-top:5px">
                   <a style="font-size:13px;font-weight:700;color:#2563eb" href="/service-tickets/${encodeURIComponent(ticket.id)}">Open ticket</a>
@@ -413,8 +419,9 @@ export default function ServiceTicketMap({ tickets }: Props) {
             <MenuItem value="all">Any age</MenuItem><MenuItem value="7">Open 7+ days</MenuItem><MenuItem value="14">Open 14+ days</MenuItem>
           </TextField>
         </Stack>
+        <TextField select size="small" label="Service priority" value={filters.priority} onChange={e=>setFilters(old=>({...old,priority:e.target.value}))} sx={{maxWidth:260}}><MenuItem value="all">All priorities</MenuItem><MenuItem value="unclassified">Unclassified</MenuItem>{PRIORITIES.map(p=><MenuItem key={p.value} value={p.value}>{p.label}</MenuItem>)}</TextField>
         <FormControlLabel control={<Checkbox size="small" checked={filters.preferred} onChange={e => setFilters(old => ({...old, preferred: e.target.checked}))} />} label="Preferred customers only" />
-        <Typography variant="caption" color="text.secondary">Date limits apply to Scheduled status only. Overdue and unknown dates remain visible. Status counts are before filtering.</Typography>
+        <Typography variant="caption" color="text.secondary">Pin outlines highlight urgent or aging tickets; open a pin to see exact priority. Date limits apply to Scheduled status only. Overdue and unknown dates remain visible. Status counts are before filtering.</Typography>
       </Stack>
       {error ? <Alert severity="error" action={<Button color="inherit" size="small" onClick={() => setRetry(n => n+1)}>Try Again</Button>}>{error}</Alert> : null}
       {visibleTickets.length === 0 ? <Alert severity="info">No open service tickets match the selected map filters.</Alert> : null}
@@ -463,7 +470,7 @@ export default function ServiceTicketMap({ tickets }: Props) {
                     <Typography variant="body2">{ticket.customerDisplayName}</Typography>
                     <Typography variant="caption" color="text.secondary">{address}</Typography>
                     <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
-                      <Typography variant="caption" color="text.secondary">{statusLabel(ticket.status)} · {ticket.estimatedDurationMinutes ? `${(ticket.estimatedDurationMinutes / 60).toFixed(1)} hr estimated` : "Duration not set"}</Typography>
+                      <Typography variant="caption" color="text.secondary">{statusLabel(ticket.status)} · {priorityInfo(ticket.priority).label} · {ticket.estimatedDurationMinutes ? `${(ticket.estimatedDurationMinutes / 60).toFixed(1)} hr estimated` : "Duration not set"}</Typography>
                       <Button component={Link} href={`/service-tickets/${encodeURIComponent(ticket.id)}`} size="small">Open</Button>
                     </Stack>
                   </Stack>

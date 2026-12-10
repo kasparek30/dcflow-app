@@ -5,13 +5,14 @@ import { useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   collection,
-  getDocs,
+  onSnapshot,
   orderBy,
   query,
   where,
 } from "firebase/firestore";
 import {
   Alert,
+  Drawer, IconButton, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, 
   Box,
   Button,
   Card,
@@ -53,6 +54,11 @@ import ProtectedPage from "../../components/ProtectedPage";
 import { useAuthContext } from "../../src/context/auth-context";
 import { db } from "../../src/lib/firebase";
 import { formatDateTimeRange12h } from "../../src/lib/time-format";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
+import RegionalLocationPreview from "../../components/service-tickets/RegionalLocationPreview";
+import TicketDispatchPanel from "../../components/service-tickets/TicketDispatchPanel";
+import { PRIORITIES, normalizePriority, priorityInfo, priorityRank, dispatchRole, operationalTicket, needsAgingReview, contactCount } from "../../src/lib/service-ticket-priority";
 import type { ServiceTicket } from "../../src/types/service-ticket";
 const ServiceTicketMap = dynamic(() => import("../../components/service-tickets/ServiceTicketMap"), { ssr: false });
 type StatusFilter =
@@ -73,6 +79,7 @@ type AgingTone =
 type ServiceTicketListItem = ServiceTicket & {
   status?: string;
   preferredCustomer?: boolean;
+  phonePrimary?: string;
   openedAt?: unknown;
   firstDispatchedAt?: unknown;
   firstStartedAt?: unknown;
@@ -87,7 +94,6 @@ type ServiceTicketListItem = ServiceTicket & {
     qboInvoiceStatus?: string | null;
   } | null;
 };
-type CustomerPreferenceLookup = Record<string, boolean>;
 type ScheduledServiceTrip = {
   id: string;
   serviceTicketId: string;
@@ -504,8 +510,16 @@ export default function ServiceTicketsPage() {
     role === "technician" ||
     role === "helper" ||
     role === "apprentice";
-  const defaultStatus: StatusFilter = isFieldUser ? "new" : "all";
+  const defaultStatus: StatusFilter = "new";
   const defaultHideCompleted = isFieldUser ? true : false;
+  const canManageDispatch = dispatchRole(role);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [quickFilter, setQuickFilter] = useState("all");
+  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [sortMode, setSortMode] = useState("priority");
+  const [retry, setRetry] = useState(0);
+  const [clock, setClock] = useState(Date.now());
+  useEffect(() => {const id=window.setInterval(()=>setClock(Date.now()),30000);return()=>window.clearInterval(id);},[]);
   const [loading, setLoading] = useState(true);
   const [tickets, setTickets] = useState<ServiceTicketListItem[]>([]);
   const [scheduledTrips, setScheduledTrips] = useState<ScheduledServiceTrip[]>([]);
@@ -525,62 +539,30 @@ export default function ServiceTicketsPage() {
   const [preferredOnly, setPreferredOnly] =
     useState<boolean>(false);
   useEffect(() => {
-    async function loadTickets() {
-      try {
-        setLoading(true);
-        setError("");
-        const ticketQuery = query(
-          collection(db, "serviceTickets"),
-          orderBy("createdAt", "desc")
-        );
-        // Query active service trips directly: ticket-level schedule fields can be stale.
-        // If trip lookup fails, keep the list usable but do not invent trip dates.
-        const [ticketSnap, customerSnap, tripResult] = await Promise.all([
-          getDocs(ticketQuery),
-          getDocs(collection(db, "customers")),
-          getDocs(query(collection(db, "trips"), where("status", "in", ["planned", "in_progress"])))
-            .then((snapshot) => ({ snapshot, error: "" }))
-            .catch((error: unknown) => ({ snapshot: null, error: error instanceof Error ? error.message : "Trip lookup failed" })),
-        ]);
-        if (tripResult.snapshot) {
-          setScheduledTrips(tripResult.snapshot.docs.flatMap((tripDoc) => {
-            const trip = tripDoc.data() as any;
-            const serviceTicketId = String(trip.link?.serviceTicketId || trip.serviceTicketId || "").trim();
-            if (!serviceTicketId || trip.active === false || String(trip.type || "service") !== "service") return [];
-            const crew = trip.crewConfirmed || trip.crew || {};
-            const crewNames = Array.from(new Set([
-              crew.primaryTechName, crew.helperName, crew.secondaryTechName, crew.secondaryHelperName,
-            ].map((value) => String(value || "").trim()).filter(Boolean)));
-            return [{
-              id: tripDoc.id, serviceTicketId,
-              date: String(trip.date || ""),
-              startTime: String(trip.startTime || ""),
-              endTime: String(trip.endTime || ""),
-              timeWindow: String(trip.timeWindow || "custom"),
-              status: String(trip.status || ""),
-              crewNames,
-            } satisfies ScheduledServiceTrip];
-          }));
-        } else {
-          console.warn("[DCFlow] Could not load active trip dates for the map:", tripResult.error);
-        }
-        const preferredLookup: CustomerPreferenceLookup = {};
-        customerSnap.docs.forEach((customerDoc) => {
-          const customerData = customerDoc.data() as any;
-          preferredLookup[customerDoc.id] = Boolean(
-            customerData.preferredCustomer
-          );
-        });
+    if (!appUser?.uid || appUser.active === false) return;
+    setLoading(true); setError(""); setTickets([]); setScheduledTrips([]);
+    let ticketDocs: import("firebase/firestore").QueryDocumentSnapshot[] = [];
+    let customerLookup: Record<string, {preferredCustomer:boolean;phonePrimary:string}> = {};
+    let ticketsReady=false, customersReady=false, tripsReady=false;
+    function refresh() {
+      if (!ticketsReady || !customersReady || !tripsReady) return;
         const items: ServiceTicketListItem[] =
-          ticketSnap.docs.map((docSnap) => {
+          ticketDocs.map((docSnap) => {
             const data = docSnap.data() as any;
             const customerId = data.customerId ?? "";
             return {
               id: docSnap.id,
               customerId,
+              ticketCode: data.ticketCode ?? undefined,
+              ticketNumber: data.ticketNumber ?? undefined,
+              phonePrimary: customerLookup[customerId]?.phonePrimary || "",
+              priority: normalizePriority(data.priority),
+              customerFollowUpCount: contactCount(data.customerFollowUpCount),
+              lastCustomerContactAt: data.lastCustomerContactAt ?? null,
+              lastCustomerContactByName: data.lastCustomerContactByName ?? null,
               customerDisplayName: data.customerDisplayName ?? "",
               preferredCustomer: Boolean(
-                preferredLookup[customerId]
+                customerLookup[customerId]?.preferredCustomer
               ),
               serviceAddressId: data.serviceAddressId ?? undefined,
               serviceAddressLabel: data.serviceAddressLabel ?? undefined,
@@ -615,19 +597,54 @@ export default function ServiceTicketsPage() {
               billing: data.billing ?? null,
             };
           });
-        setTickets(items);
-      } catch (err: unknown) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Failed to load service tickets."
-        );
-      } finally {
-        setLoading(false);
-      }
+      setTickets(items); setLoading(false);
     }
-    loadTickets();
-  }, []);
+    const fail=(e:Error)=>{setError(e.message);setLoading(false);};
+    const stopTickets=onSnapshot(query(collection(db,"serviceTickets"),orderBy("createdAt","desc")),snap=>{ticketDocs=snap.docs;ticketsReady=true;refresh();},fail);
+    const stopCustomers=onSnapshot(collection(db,"customers"),snap=>{customerLookup={};snap.docs.forEach(d=>{const v=d.data();customerLookup[d.id]={preferredCustomer:Boolean(v.preferredCustomer),phonePrimary:String(v.phonePrimary||v.phone||"")};});customersReady=true;refresh();},fail);
+    const stopTrips=onSnapshot(query(collection(db,"trips"),where("status","in",["planned","in_progress"])),snap=>{
+      setScheduledTrips(snap.docs.flatMap(tripDoc=>{
+            const trip = tripDoc.data() as any;
+            const serviceTicketId = String(trip.link?.serviceTicketId || trip.serviceTicketId || "").trim();
+            if (!serviceTicketId || trip.active === false || String(trip.type || "service") !== "service") return [];
+            const crew = trip.crewConfirmed || trip.crew || {};
+            const crewNames = Array.from(new Set([
+              crew.primaryTechName, crew.helperName, crew.secondaryTechName, crew.secondaryHelperName,
+            ].map((value) => String(value || "").trim()).filter(Boolean)));
+            return [{
+              id: tripDoc.id, serviceTicketId,
+              date: String(trip.date || ""),
+              startTime: String(trip.startTime || ""),
+              endTime: String(trip.endTime || ""),
+              timeWindow: String(trip.timeWindow || "custom"),
+              status: String(trip.status || ""),
+              crewNames,
+            } satisfies ScheduledServiceTrip];
+      }));
+      tripsReady=true;refresh();
+    },e=>{setScheduledTrips([]);console.warn("[DCFlow] Active trip lookup failed",e);setError("Active trip information could not be loaded. Retry before scheduling.");setLoading(false);});
+    return()=>{stopTickets();stopCustomers();stopTrips();};
+  }, [appUser?.uid, appUser?.active, retry]);
+  const selectedTicket=tickets.find(t=>t.id===selectedId);
+  const selectedAddress = selectedTicket ? [
+    selectedTicket.serviceAddressLine1, selectedTicket.serviceAddressLine2,
+    selectedTicket.serviceCity, selectedTicket.serviceState, selectedTicket.servicePostalCode,
+  ].map(part => String(part || "").trim()).filter(Boolean).join(", ") : "";
+  const selectedMapUrl = selectedTicket?.serviceAddressLine1?.trim() && selectedTicket?.serviceCity?.trim() && selectedTicket?.serviceState?.trim()
+    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(selectedAddress)}`
+    : "";
+  const activeTripIds=useMemo(()=>new Set(scheduledTrips.map(t=>t.serviceTicketId)),[scheduledTrips]);
+  const isWaiting=(t:ServiceTicketListItem)=>operationalTicket(t)&&!activeTripIds.has(t.id)&&(["new","follow_up"].includes(String(t.status)) || (t.status==="scheduled"&&!t.scheduledDate&&!isAssigned(t)));
+  const isAging=(t:ServiceTicketListItem)=>isWaiting(t)&&needsAgingReview(t,getTicketOpenedDate(t),clock);
+  const queue=tickets.filter(isWaiting);
+  const openTickets=tickets.filter(operationalTicket);
+  const stats=[
+    {key:"p1",label:"Emergencies",detail:"Immediate attention",count:queue.filter(t=>t.priority==="p1").length,color:"#f87171"},
+    {key:"p2",label:"High priority",detail:"Needs scheduling",count:queue.filter(t=>t.priority==="p2").length,color:"#fb923c"},
+    {key:"unclassified",label:"Needs priority",detail:"Review unclassified",count:queue.filter(t=>!t.priority).length,color:"#a78bfa"},
+    {key:"aging",label:"Aging",detail:"Waiting for service",count:queue.filter(isAging).length,color:"#facc15"},
+    {key:"calls",label:"Repeated calls",detail:"3+ inbound contacts",count:openTickets.filter(t=>contactCount(t.customerFollowUpCount)>=3).length,color:"#60a5fa"},
+  ];
   const preferredTicketCount = useMemo(() => {
     return tickets.filter((ticket) => ticket.preferredCustomer).length;
   }, [tickets]);
@@ -635,6 +652,14 @@ export default function ServiceTicketsPage() {
     const normalizedSearch = searchText.trim().toLowerCase();
     const base = tickets.filter((ticket) => {
       const status = normalize(ticket.status);
+      if (ticket.active === false && availableOnly) return false;
+      if (canManageDispatch) {
+        if(priorityFilter!=="all" && (priorityFilter==="unclassified" ? !!ticket.priority : ticket.priority!==priorityFilter)) return false;
+        if(quickFilter==="p1"||quickFilter==="p2") {if(!isWaiting(ticket)||ticket.priority!==quickFilter)return false;}
+        if(quickFilter==="unclassified"&&(!isWaiting(ticket)||ticket.priority))return false;
+        if(quickFilter==="aging"&&!isAging(ticket))return false;
+        if(quickFilter==="calls"&&(!operationalTicket(ticket)||contactCount(ticket.customerFollowUpCount)<3))return false;
+      }
       if (
         hideCompleted &&
         (
@@ -649,11 +674,7 @@ export default function ServiceTicketsPage() {
         return false;
       }
       if (availableOnly) {
-        const assigned = isAssigned(ticket);
-        if (assigned) return false;
-        if (!(status === "new" || status === "scheduled")) {
-          return false;
-        }
+        if (canManageDispatch ? !isWaiting(ticket) : (isAssigned(ticket) || !(status === "new" || status === "scheduled"))) return false;
       }
       if (
         statusFilter !== "all" &&
@@ -687,6 +708,9 @@ export default function ServiceTicketsPage() {
         ? "preferred preferred customer priority customer"
         : "";
       const haystack = [
+        ticket.ticketCode,
+        ticket.ticketNumber,
+        priorityInfo(ticket.priority).label,
         ticket.issueSummary,
         ticket.issueDetails,
         ticket.customerDisplayName,
@@ -712,6 +736,15 @@ export default function ServiceTicketsPage() {
       return haystack.includes(normalizedSearch);
     });
     return [...base].sort((a, b) => {
+      if(canManageDispatch){
+        const aOpen=operationalTicket(a),bOpen=operationalTicket(b);
+        if(aOpen!==bOpen)return aOpen?-1:1;
+        const age=(t:ServiceTicketListItem)=>getTicketOpenedDate(t)?.getTime()??Number.MAX_SAFE_INTEGER;
+        if(sortMode==="newest")return age(b)-age(a);
+        if(sortMode==="oldest")return age(a)-age(b);
+        if(sortMode==="calls")return contactCount(b.customerFollowUpCount)-contactCount(a.customerFollowUpCount)||age(a)-age(b);
+        return priorityRank(a.priority)-priorityRank(b.priority)||age(a)-age(b)||a.id.localeCompare(b.id);
+      }
       const aAssigned = isAssigned(a);
       const bAssigned = isAssigned(b);
       if (aAssigned !== bAssigned) {
@@ -741,7 +774,7 @@ export default function ServiceTicketsPage() {
     scheduleFilter,
     hideCompleted,
     availableOnly,
-    preferredOnly,
+    preferredOnly, canManageDispatch, quickFilter, priorityFilter, sortMode, activeTripIds, clock,
   ]);
   const tripByTicketId = useMemo(() => {
     const byTicket = new Map<string, ScheduledServiceTrip>();
@@ -771,6 +804,7 @@ export default function ServiceTicketsPage() {
     serviceState: ticket.serviceState || "",
     servicePostalCode: ticket.servicePostalCode || "",
     preferredCustomer: Boolean(ticket.preferredCustomer),
+    priority: ticket.priority ?? null,
     estimatedDurationMinutes: ticket.estimatedDurationMinutes || 0,
     assignedTechnicianName: ticket.assignedTechnicianName || "",
     ageDays: getTicketAgeInfo(ticket)?.days ?? null,
@@ -787,6 +821,7 @@ export default function ServiceTicketsPage() {
     setHideCompleted(defaultHideCompleted);
     setAvailableOnly(false);
     setPreferredOnly(false);
+    setQuickFilter("all"); setPriorityFilter("all"); setSortMode("priority");
   }
   return (
     <ProtectedPage fallbackTitle="Service Tickets">
@@ -866,6 +901,7 @@ export default function ServiceTicketsPage() {
                 New Service Ticket
               </Button>
             </Stack>
+            {canManageDispatch && viewMode === "list" && <Box sx={{display:"grid",gridTemplateColumns:{xs:"repeat(2,minmax(0,1fr))",md:"repeat(3,minmax(0,1fr))",xl:"repeat(5,minmax(0,1fr))"},gap:1}}>{stats.map(stat=><Card key={stat.key} variant="outlined" sx={{borderColor:alpha(stat.color,quickFilter===stat.key ? .8 : .25),bgcolor:alpha(stat.color,.055)}}><CardActionArea onClick={()=>{const next=quickFilter===stat.key?"all":stat.key;clearFilters();setQuickFilter(next);setStatusFilter(next==="all"?defaultStatus:"all");setAvailableOnly(next==="all");}} sx={{p:1.5}}><Stack spacing={.35}><Typography sx={{fontSize:26,fontWeight:800,color:stat.color,lineHeight:1}}>{stat.count}</Typography><Typography variant="body2" fontWeight={750}>{stat.label}</Typography><Typography variant="caption" color="text.secondary">{stat.detail}</Typography></Stack></CardActionArea></Card>)}</Box>}
             {viewMode === "list" ? <SectionSurface>
               <Box sx={{ p: { xs: 2, md: 2.5 } }}>
                 <Stack spacing={2.25}>
@@ -959,6 +995,11 @@ export default function ServiceTicketsPage() {
                       </Select>
                     </FormControl>
                   </Box>
+                  {canManageDispatch && <Stack direction={{xs:"column",sm:"row"}} spacing={1.5} alignItems={{sm:"center"}}>
+                    <TextField select size="small" label="Priority" value={priorityFilter} onChange={e=>setPriorityFilter(e.target.value)} sx={{minWidth:160}}><MenuItem value="all">All priorities</MenuItem><MenuItem value="unclassified">Unclassified</MenuItem>{PRIORITIES.map(p=><MenuItem key={p.value} value={p.value}>{p.label}</MenuItem>)}</TextField>
+                    <TextField select size="small" label="Sort by" value={sortMode} onChange={e=>setSortMode(e.target.value)} sx={{minWidth:200}}><MenuItem value="priority">Priority · oldest first</MenuItem><MenuItem value="oldest">Oldest first</MenuItem><MenuItem value="newest">Newest first</MenuItem><MenuItem value="calls">Most follow-ups</MenuItem></TextField>
+                    {quickFilter!=="all"&&<Chip label={stats.find(x=>x.key===quickFilter)?.label||quickFilter} onDelete={()=>setQuickFilter("all")} color="primary"/>}
+                  </Stack>}
                   <Divider />
                   <Stack
                     direction={{ xs: "column", lg: "row" }}
@@ -1149,6 +1190,7 @@ export default function ServiceTicketsPage() {
                 severity="error"
                 variant="outlined"
                 icon={<ErrorOutlineRoundedIcon />}
+                action={<Button color="inherit" onClick={()=>setRetry(n=>n+1)}>Try Again</Button>}
               >
                 {error}
               </Alert>
@@ -1187,10 +1229,77 @@ export default function ServiceTicketsPage() {
                 </Box>
               </SectionSurface>
             ) : null}
+            {!loading && !error && viewMode === "list" && filteredTickets.length > 0 && canManageDispatch ? (
+              <TableContainer
+                component={Card}
+                variant="outlined"
+                sx={{ display: { xs: "none", lg: "block" }, width: "100%", minWidth: 0, overflow: "visible", borderRadius: 1 }}
+              >
+                <Table
+                  size="small"
+                  aria-label="Service ticket dispatch queue"
+                  sx={{ width: "100%", tableLayout: "fixed", "& .MuiTableCell-root": { px: { lg: 1, xl: 1.2 }, py: 1.2, verticalAlign: "middle", overflowWrap: "anywhere" } }}
+                >
+                  <TableHead>
+                    <TableRow sx={{ bgcolor: "background.paper" }}>
+                      {[
+                        { label: "Priority", width: "13%" },
+                        { label: "Ticket / customer", width: "20%" },
+                        { label: "Service request / location", width: "27%" },
+                        { label: "Est.", width: "7%" },
+                        { label: "Waiting / open", width: "12%" },
+                        { label: "Contacts", width: "8%" },
+                        { label: "Status / crew", width: "13%" },
+                      ].map(h => (
+                        <TableCell key={h.label} sx={{ width: h.width, fontWeight: 800, lineHeight: 1.35, position: "static", bgcolor: "background.paper" }}>
+                          {h.label}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {filteredTickets.map(t => {
+                      const info = priorityInfo(t.priority), age = getTicketAgeInfo(t), trip = tripByTicketId.get(t.id), count = contactCount(t.customerFollowUpCount);
+                      const ticketLabel = t.ticketCode || (t.ticketNumber ? `#${t.ticketNumber}` : "");
+                      return (
+                        <TableRow key={t.id} hover selected={selectedId === t.id} sx={{ cursor: "pointer" }} onClick={() => setSelectedId(t.id)}>
+                          <TableCell>
+                            <Chip size="small" label={info.label} sx={{ color: info.color, bgcolor: alpha(info.color, .12), fontWeight: 800, maxWidth: "100%", height: "auto", minHeight: 24, "& .MuiChip-label": { whiteSpace: "normal", overflowWrap: "anywhere", px: .75, py: .25 } }} />
+                          </TableCell>
+                          <TableCell>
+                            <Button
+                              size="small"
+                              aria-label={`Preview service ticket for ${t.customerDisplayName || "customer"}: ${t.issueSummary || "Service ticket"}`}
+                              onClick={e => { e.stopPropagation(); setSelectedId(t.id); }}
+                              sx={{ p: 0, minWidth: 0, maxWidth: "100%", textTransform: "none", justifyContent: "flex-start", textAlign: "left", color: "text.primary", fontWeight: 700, fontSize: "0.875rem", lineHeight: 1.4, overflowWrap: "anywhere", "&:hover": { bgcolor: "transparent", color: "primary.light" }, "&.Mui-focusVisible": { outline: `2px solid ${theme.palette.primary.main}`, outlineOffset: 2 } }}
+                            >
+                              {t.preferredCustomer && <StarRoundedIcon sx={{ fontSize: 14, color: "success.light", flexShrink: 0, mr: .5 }} />}
+                              <Box component="span" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>{t.customerDisplayName || "—"}</Box>
+                            </Button>
+                            {ticketLabel && <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: .25 }}>{ticketLabel}</Typography>}
+                          </TableCell>
+                          <TableCell>
+                            <Typography variant="body2" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>{t.issueSummary || "Service ticket"}</Typography>
+                            <Typography variant="caption" display="block" color="text.secondary">{t.serviceAddressLine1}{t.serviceCity ? `, ${t.serviceCity}` : ""}</Typography>
+                          </TableCell>
+                          <TableCell>{formatEstimatedDurationHours(t.estimatedDurationMinutes)}</TableCell>
+                          <TableCell><Typography variant="body2" sx={{ color: isAging(t) ? "warning.light" : "text.secondary" }}>{age?.label || "—"}</Typography></TableCell>
+                          <TableCell><Typography variant="body2" color={count >= 3 ? "warning.light" : "text.secondary"}>{count || "—"}{count >= 3 ? " · Review" : ""}</Typography></TableCell>
+                          <TableCell>
+                            <Chip size="small" label={getStatusLabel(t.status)} sx={{ ...statusTone(t.status).sx, maxWidth: "100%", height: "auto", minHeight: 24, "& .MuiChip-label": { whiteSpace: "normal", overflowWrap: "anywhere", px: .75, py: .25 } }} />
+                            <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: .25 }}>{trip ? `${trip.date} · ${trip.crewNames.join(", ") || "Unassigned"}` : t.assignedTechnicianName || "Unassigned"}</Typography>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+            ) : null}
             {!loading && !error && viewMode === "list" && filteredTickets.length > 0 ? (
               <Box
                 sx={{
-                  display: "grid",
+                  display: canManageDispatch ? {xs:"grid",lg:"none"} : "grid",
                   gridTemplateColumns: {
                     xs: "1fr",
                     md: "repeat(2, minmax(0, 1fr))",
@@ -1366,6 +1475,7 @@ export default function ServiceTicketsPage() {
                                 useFlexGap
                                 justifyContent="flex-end"
                               >
+                                {(canManageDispatch||!!ticket.priority)&&<Chip size="small" label={priorityInfo(ticket.priority).label} sx={{color:priorityInfo(ticket.priority).color}}/>}
                                 {ageInfo ? (
                                   <Chip
                                     size="small"
@@ -1558,6 +1668,71 @@ export default function ServiceTicketsPage() {
             ) : null}
           </Stack>
         </Box>
+        {canManageDispatch && <Drawer anchor="right" open={!!selectedTicket} onClose={()=>setSelectedId(null)} PaperProps={{sx:{width:{xs:"100%",sm:480},maxWidth:"100vw",p:2,overflowY:"auto",pb:12}}}>
+          {selectedTicket&&<Stack spacing={2}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center"><Typography variant="h6" fontWeight={800}>{selectedTicket.ticketCode||(selectedTicket.ticketNumber?`#${selectedTicket.ticketNumber}`:"Service ticket")}</Typography><IconButton aria-label="Close ticket preview" onClick={()=>setSelectedId(null)}><CloseRoundedIcon/></IconButton></Stack>
+            <Typography variant="h6" fontWeight={800}>{selectedTicket.issueSummary||"Service ticket"}</Typography>
+            <Stack direction="row" alignItems="center" spacing={.5}>
+              {selectedTicket.preferredCustomer && <StarRoundedIcon sx={{ color: "success.light", fontSize: 17, flexShrink: 0 }} />}
+              {selectedTicket.customerId ? (
+                <Typography component={Link} href={`/customers/${encodeURIComponent(selectedTicket.customerId)}`} fontWeight={700} sx={{ color: "primary.light", textDecoration: "none", overflowWrap: "anywhere", display: "inline-flex", alignItems: "center", gap: .5, "&:hover": { textDecoration: "underline" } }}>
+                  <Box component="span">{selectedTicket.customerDisplayName || "Customer"}</Box>
+                  <ArrowForwardRoundedIcon sx={{ fontSize: 14, flexShrink: 0 }} />
+                </Typography>
+              ) : <Typography fontWeight={700}>{selectedTicket.customerDisplayName || "Customer"}</Typography>}
+            </Stack>
+            {selectedMapUrl ? (
+              <Typography component="a" href={selectedMapUrl} target="_blank" rel="noopener noreferrer" variant="body2" title="Open service address in Google Maps (new tab)" sx={{ display: "flex", alignItems: "flex-start", gap: .75, color: "primary.light", textDecoration: "none", "&:hover": { textDecoration: "underline" } }}>
+                <PlaceRoundedIcon sx={{ fontSize: 17, flexShrink: 0 }} />
+                <Box component="span" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>{selectedAddress}</Box>
+                <OpenInNewRoundedIcon sx={{ fontSize: 14, flexShrink: 0, mt: .25 }} />
+              </Typography>
+            ) : <Typography variant="body2" color="text.secondary">{selectedAddress || "No service address recorded."}</Typography>}
+            {selectedTicket.phonePrimary&&<Typography variant="body2"><Box component="a" href={`tel:${selectedTicket.phonePrimary.replace(/[^+0-9]/g,"")}`} sx={{color:"primary.light"}}>{selectedTicket.phonePrimary}</Box></Typography>}
+            {selectedMapUrl && <RegionalLocationPreview key={selectedAddress} address={selectedAddress} href={selectedMapUrl}/>}
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap><Chip size="small" label={getStatusLabel(selectedTicket.status)} sx={statusTone(selectedTicket.status).sx}/><Chip size="small" label={getTicketAgeInfo(selectedTicket)?.label||"Age unavailable"}/><Chip size="small" label={formatEstimatedDurationHours(selectedTicket.estimatedDurationMinutes)}/></Stack>
+            <Card variant="outlined" sx={{borderRadius:2}}>
+              <CardContent sx={{p:2,"&:last-child":{pb:2}}}>
+                <Stack spacing={1.5}>
+                  <Stack direction="row" alignItems="center" spacing={1}>
+                    <BuildCircleRoundedIcon color="primary" fontSize="small"/>
+                    <Typography fontWeight={800}>Service ticket details</Typography>
+                  </Stack>
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" fontWeight={700}>Issue details</Typography>
+                    <Typography variant="body2" sx={{mt:.5,whiteSpace:"pre-wrap",overflowWrap:"anywhere",lineHeight:1.65}}>{selectedTicket.issueDetails?.trim()||"No additional issue details recorded."}</Typography>
+                  </Box>
+                  <Divider/>
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" fontWeight={700}>Internal notes</Typography>
+                    <Typography variant="body2" sx={{mt:.5,whiteSpace:"pre-wrap",overflowWrap:"anywhere",lineHeight:1.65}}>{selectedTicket.internalNotes?.trim()||"No internal notes recorded."}</Typography>
+                  </Box>
+                  <Divider/>
+                  <Box sx={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:1.5}}>
+                    <Box>
+                      <Typography variant="caption" color="text.secondary" fontWeight={700}>Estimated duration</Typography>
+                      <Typography variant="body2" fontWeight={600}>{formatEstimatedDurationHours(selectedTicket.estimatedDurationMinutes)}</Typography>
+                    </Box>
+                    <Box>
+                      <Typography variant="caption" color="text.secondary" fontWeight={700}>Assigned crew</Typography>
+                      <Typography variant="body2" sx={{overflowWrap:"anywhere"}}>{tripByTicketId.get(selectedTicket.id)?.crewNames.join(", ")||selectedTicket.assignedTechnicianName||"Unassigned"}</Typography>
+                    </Box>
+                    <Box sx={{gridColumn:"1 / -1"}}>
+                      <Typography variant="caption" color="text.secondary" fontWeight={700}>Schedule</Typography>
+                      <Typography variant="body2">{(() => {
+                        const trip=tripByTicketId.get(selectedTicket.id);
+                        if(trip) return trip.timeWindow==="all_day"?`${trip.date} · All day`:trip.timeWindow==="am"?`${trip.date} · AM`:trip.timeWindow==="pm"?`${trip.date} · PM`:formatDateTimeRange12h(trip.date,trip.startTime,trip.endTime);
+                        return getScheduleText(selectedTicket);
+                      })()}</Typography>
+                    </Box>
+                  </Box>
+                </Stack>
+              </CardContent>
+            </Card>
+            <Stack direction="row" spacing={1}><Button component={Link} href={`/service-tickets/${encodeURIComponent(selectedTicket.id)}`} variant="contained" fullWidth>Open full ticket</Button>{operationalTicket(selectedTicket)&&<Button component={Link} href={`/service-tickets/${encodeURIComponent(selectedTicket.id)}/schedule`} variant="outlined" fullWidth>Schedule trip</Button>}</Stack>
+            <TicketDispatchPanel key={selectedTicket.id} ticketId={selectedTicket.id}/>
+          </Stack>}
+        </Drawer>}
       </AppShell>
     </ProtectedPage>
   );

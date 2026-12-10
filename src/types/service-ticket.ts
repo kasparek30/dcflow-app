@@ -1,51 +1,21 @@
-// src/types/service-ticket.ts
-export type ServiceTicketStatus =
-  | "new"
-  | "scheduled"
-  | "in_progress"
-  | "follow_up"
-  | "completed"
-  | "invoiced"
-  | "cancelled";
-
+export type ServiceTicketStatus = "new" | "scheduled" | "in_progress" | "follow_up" | "completed" | "invoiced" | "cancelled";
+export type ServiceTicketPriority = "p1" | "p2" | "p3" | "p4";
 export type ServiceTicket = {
-  id: string;
-  customerId: string;
-  customerDisplayName: string;
-
-  serviceAddressId?: string;
-  serviceAddressLabel?: string;
-  serviceAddressLine1: string;
-  serviceAddressLine2?: string;
-  serviceCity: string;
-  serviceState: string;
-  servicePostalCode: string;
-
-  issueSummary: string;
-  issueDetails?: string;
-
-  status: ServiceTicketStatus;
-
+  id: string; customerId: string; customerDisplayName: string;
+  ticketCode?: string; ticketNumber?: number;
+  serviceAddressId?: string; serviceAddressLabel?: string;
+  serviceAddressLine1: string; serviceAddressLine2?: string;
+  serviceCity: string; serviceState: string; servicePostalCode: string;
+  issueSummary: string; issueDetails?: string; status: ServiceTicketStatus;
   estimatedDurationMinutes: number;
-
-  scheduledDate?: string;
-  scheduledStartTime?: string;
-  scheduledEndTime?: string;
-
-  assignedTechnicianId?: string;
-  assignedTechnicianName?: string;
-
-  primaryTechnicianId?: string;
-  secondaryTechnicianId?: string;
-  secondaryTechnicianName?: string;
-
-  assignedTechnicianIds?: string[];
-  helperIds?: string[];
-  helperNames?: string[];
-
-  internalNotes?: string;
-
-  active: boolean;
-  createdAt?: string;
-  updatedAt?: string;
+  scheduledDate?: string; scheduledStartTime?: string; scheduledEndTime?: string;
+  assignedTechnicianId?: string; assignedTechnicianName?: string;
+  primaryTechnicianId?: string; secondaryTechnicianId?: string; secondaryTechnicianName?: string;
+  assignedTechnicianIds?: string[]; helperIds?: string[]; helperNames?: string[];
+  internalNotes?: string; active: boolean; createdAt?: string; updatedAt?: string;
+  priority?: ServiceTicketPriority | null;
+  customerFollowUpCount?: number;
+  lastCustomerContactAt?: string | null;
+  lastCustomerContactByName?: string | null;
+  nextCustomerUpdateAt?: string | null;
 };
