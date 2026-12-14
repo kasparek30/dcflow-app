@@ -18,9 +18,11 @@ import {
   Button,
   Card,
   CardContent,
+  Checkbox,
   Chip,
   CircularProgress,
   Divider,
+  FormControlLabel,
   MenuItem,
   Stack,
   TextField,
@@ -126,6 +128,7 @@ export default function AdminDailyCrewOverridesPage() {
   const [actionError, setActionError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [showHistory, setShowHistory] = useState(false);
   const [search, setSearch] = useState("");
   const [limit, setLimit] = useState(30);
 
@@ -210,7 +213,9 @@ export default function AdminDailyCrewOverridesPage() {
     const q = search.trim().toLowerCase();
     const priority: Record<OverrideStatus, number> = { today: 0, upcoming: 1, expired: 2, inactive: 3 };
     return items.filter((item) => {
-      if (filter !== "all" && getStatus(item, today) !== filter) return false;
+      const status = getStatus(item, today);
+      if (!showHistory && (status === "expired" || status === "inactive")) return false;
+      if (filter !== "all" && status !== filter) return false;
       return !q || [names.get(item.helperUid), names.get(item.assignedTechUid), item.note, item.date]
         .some((value) => String(value || "").toLowerCase().includes(q));
     }).sort((a, b) => {
@@ -218,7 +223,7 @@ export default function AdminDailyCrewOverridesPage() {
       const sb = getStatus(b, today);
       return priority[sa] - priority[sb] || (sa === "upcoming" ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date));
     });
-  }, [items, today, filter, search, names]);
+  }, [items, today, filter, search, names, showHistory]);
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -367,25 +372,35 @@ export default function AdminDailyCrewOverridesPage() {
                       <TodayRoundedIcon color="primary" />
                       <Box sx={{ flex: 1, minWidth: 0 }}>
                         <Typography variant="h6" sx={{ fontWeight: 800 }}>Crew reassignments</Typography>
-                        <Typography variant="body2" color="text.secondary">Current, upcoming and past assignments.</Typography>
+                        <Typography variant="body2" color="text.secondary">{showHistory ? "Current, upcoming and past assignments." : "Active today and upcoming assignments."}</Typography>
                       </Box>
                       {!listLoading && !listError ? <Chip size="small" variant="outlined" label={`${visibleItems.length}`} /> : null}
                     </Stack>
                     <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "minmax(0, 1fr) 155px" }, gap: 1 }}>
                       <TextField size="small" label="Search names or notes" value={search} onChange={(e) => { setSearch(e.target.value); setLimit(30); }} InputProps={{ startAdornment: <SearchRoundedIcon sx={{ mr: 1, color: "text.secondary", fontSize: 20 }} /> }} />
                       <TextField select size="small" label="Status" value={filter} onChange={(e) => { setFilter(e.target.value as StatusFilter); setLimit(30); }}>
-                        <MenuItem value="all">All assignments</MenuItem>
+                        <MenuItem value="all">{showHistory ? "All assignments" : "Current & upcoming"}</MenuItem>
                         <MenuItem value="today">Active today</MenuItem>
                         <MenuItem value="upcoming">Upcoming</MenuItem>
-                        <MenuItem value="expired">Expired</MenuItem>
-                        <MenuItem value="inactive">Inactive</MenuItem>
+                        {showHistory ? <MenuItem value="expired">Expired</MenuItem> : null}
+                        {showHistory ? <MenuItem value="inactive">Inactive</MenuItem> : null}
                       </TextField>
                     </Box>
+                    <FormControlLabel
+                      sx={{ alignSelf: "flex-start", m: 0 }}
+                      control={<Checkbox size="small" checked={showHistory} onChange={(event) => {
+                        const checked = event.target.checked;
+                        setShowHistory(checked);
+                        if (!checked) setFilter((current) => current === "expired" || current === "inactive" ? "all" : current);
+                        setLimit(30);
+                      }} />}
+                      label={<Typography variant="body2" color="text.secondary">Show history{!listLoading && !listError ? ` (${counts.history})` : ""}</Typography>}
+                    />
                     {listLoading ? <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2" color="text.secondary">Loading reassignments…</Typography></Stack> : null}
                     {listError ? <Alert severity="error" action={<Button color="inherit" size="small" onClick={() => setListRetry((n) => n + 1)}>Retry</Button>}>{listError}</Alert> : null}
                     {actionError ? <Alert severity="error" onClose={() => setActionError("")}>{actionError}</Alert> : null}
                     {actionSuccess ? <Alert severity="success" onClose={() => setActionSuccess("")}>{actionSuccess}</Alert> : null}
-                    {!listLoading && !listError && visibleItems.length === 0 ? <Box sx={{ p: 3, textAlign: "center", border: "1px dashed", borderColor: "divider", borderRadius: 2 }}><Typography variant="body2" color="text.secondary">{items.length ? "No reassignments match your filters." : "No crew reassignments yet."}</Typography></Box> : null}
+                    {!listLoading && !listError && visibleItems.length === 0 ? <Box sx={{ p: 3, textAlign: "center", border: "1px dashed", borderColor: "divider", borderRadius: 2 }}><Typography variant="body2" color="text.secondary">{search.trim() || filter !== "all" ? "No reassignments match your filters." : !showHistory ? "No active or upcoming reassignments." : "No crew reassignments yet."}</Typography></Box> : null}
                     {!listLoading && !listError ? visibleItems.slice(0, limit).map((item) => {
                       const status = getStatus(item, today);
                       const duplicate = item.active && hasConflict(items, item.date, item.helperUid, item.id);

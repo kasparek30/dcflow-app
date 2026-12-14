@@ -82,14 +82,19 @@ import NoteAltOutlinedIcon from "@mui/icons-material/NoteAltOutlined";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import ArrowOutwardRoundedIcon from "@mui/icons-material/ArrowOutwardRounded";
 import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
-import { queueProjectTripTimeEntryWrites } from "../src/lib/project-trip-time-entries";
+import {
+  queueProjectTripTimeEntryWrites,
+  roundProjectPayrollHours,
+} from "../src/lib/project-trip-time-entries";
 import {
   completeAllWorkerTimers,
   getWorkerTimerMinutesAt,
+  getTripActiveMinutesAt,
   getWorkerTimerStatus,
   pauseAllWorkersOnTrip,
   resumeAllWorkersOnTrip,
   type WorkerTimersByUid,
+  type CrewChangeHistoryEntry,
 } from "../src/lib/worker-trip-timers";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
 
@@ -177,6 +182,7 @@ type TripDoc = {
   actualEndAt?: string | null;
   pauseBlocks?: PauseBlock[] | null;
   workerTimers?: WorkerTimersByUid | null;
+  crewChangeHistory?: CrewChangeHistoryEntry[] | null;
   materials?: ProjectTripMaterial[] | null;
   materialsSummary?: string | null;
   materialNotes?: string | null;
@@ -257,10 +263,8 @@ function todayKeyLocal() {
 }
 
 function roundProjectTimerMinutesToHours(liveMinutes: number) {
-  if (!Number.isFinite(liveMinutes) || liveMinutes <= 0) return 1;
-
-  const roundedToHalfHour = Math.round(liveMinutes / 30) * 0.5;
-  return Math.max(1, roundedToHalfHour);
+  // Use the same policy as the project payroll write boundary.
+  return roundProjectPayrollHours(liveMinutes / 60);
 }
 
 function getScheduledProjectTripHours(trip?: TripDoc | null) {
@@ -303,13 +307,16 @@ function projectTimerRequiresReview(
   return elapsedMinutes > 12 * 60 || crossedCalendarDay;
 }
 
-function isValidProjectSavedHours(value: number) {
-  // Payroll follows worked time, not the 1-hour / half-hour billing minimum.
-  return Number.isFinite(value) && value >= 0 && Math.abs(value * 100 - Math.round(value * 100)) < 0.001;
+function isValidProjectSavedHours(value: string) {
+  if (!value.trim()) return false;
+  const hours = Number(value);
+  // Do not silently change a manual correction at the payroll write boundary.
+  return Number.isFinite(hours) && hours >= 0 &&
+    Number.isInteger(hours * 2) && roundProjectPayrollHours(hours) === hours;
 }
 
 function projectWorkedHours(minutes: number) {
-  return Math.round((Math.max(0, minutes) / 60) * 100) / 100;
+  return roundProjectTimerMinutesToHours(minutes);
 }
 
 function formatElapsedMinutes(totalMinutes: number) {
@@ -483,6 +490,7 @@ function getProjectTripTimerMinutesAt(trip: TripDoc, referenceMs: number) {
 function buildProjectCloseoutCrewHours(
   crew: TripCrew | null | undefined,
   defaultHours: number,
+  workerTimers?: WorkerTimersByUid | null,
 ): ProjectCloseoutCrewHour[] {
   const rows: ProjectCloseoutCrewHour[] = [];
   const seen = new Set<string>();
@@ -504,6 +512,20 @@ function buildProjectCloseoutCrewHours(
   add(crew?.helperUid, crew?.helperName, "Helper");
   add(crew?.secondaryTechUid, crew?.secondaryTechName, "Secondary Tech");
   add(crew?.secondaryHelperUid, crew?.secondaryHelperName, "Secondary Helper");
+
+  // Match the payroll writer's participant list, including crew who left early.
+  for (const [uid, timer] of Object.entries(workerTimers || {})) {
+    if (!uid || !timer) continue;
+    const existing = rows.find((row) => row.uid === uid);
+    if (existing) {
+      if (safeTrim(timer.workerName)) existing.name = safeTrim(timer.workerName);
+      if (timer.participationRole) {
+        existing.roleLabel = timer.participationRole === "helper" ? "Helper" : "Tech";
+      }
+    } else if (timer.addedMidTrip || timer.removedByUid) {
+      add(uid, timer.workerName, timer.participationRole === "helper" ? "Helper" : "Tech");
+    }
+  }
 
   return rows;
 }
@@ -768,6 +790,7 @@ function useRealtimeActiveTrip(uid: string) {
         actualEndAt: d.actualEndAt ?? d.completedAt ?? null,
         pauseBlocks: Array.isArray(d.pauseBlocks) ? d.pauseBlocks : null,
         workerTimers: d.workerTimers ?? null,
+        crewChangeHistory: Array.isArray(d.crewChangeHistory) ? d.crewChangeHistory : null,
         materials: Array.isArray(d.materials) ? d.materials : null,
         materialsSummary: d.materialsSummary ?? null,
         materialNotes: d.materialNotes ?? d.closeout?.materialNotes ?? null,
@@ -1989,6 +2012,7 @@ const showWorkload = false;
 
   const [pillActionBusy, setPillActionBusy] = useState(false);
   const [projectCloseoutOpen, setProjectCloseoutOpen] = useState(false);
+  const projectCloseoutTripRef = useRef<TripDoc | null>(null);
   const [projectHoursWorked, setProjectHoursWorked] = useState("1.00");
   const [projectTimerMinutes, setProjectTimerMinutes] = useState(0);
   const [projectTimerStoppedAt, setProjectTimerStoppedAt] = useState("");
@@ -2061,13 +2085,10 @@ const showWorkload = false;
 
     const timerStoppedAt = nowIso();
     const timerStoppedMs = parseIsoMs(timerStoppedAt);
-    const elapsedMinutes = getWorkerTimerMinutesAt(
-      activeTrip,
-      myUid,
-      timerStoppedMs,
-    );
+    const workerMinutes = getWorkerTimerMinutesAt(activeTrip, myUid, timerStoppedMs);
+    const startMs = parseIsoMs(activeTrip.actualStartAt || activeTrip.startedAt || null);
 
-    if (elapsedMinutes == null) {
+    if (workerMinutes == null || !Number.isFinite(startMs) || startMs > timerStoppedMs) {
       setProjectDockNotice(
         "Unable to finish this project trip because its timer start time is missing. Open the trip for review before saving labor hours.",
       );
@@ -2075,23 +2096,24 @@ const showWorkload = false;
       return;
     }
 
+    const elapsedMinutes = getTripActiveMinutesAt(activeTrip, timerStoppedMs);
     const timerNeedsReview = projectTimerRequiresReview(
       activeTrip,
       elapsedMinutes,
       timerStoppedAt,
     );
-    // Never replace recorded work with a scheduled shift or billing minimum.
+    // Keep actual timer minutes separate from rounded payroll hours.
     // If the timer was left running, flag it for a manual correction instead.
     const suggestedHours = projectWorkedHours(elapsedMinutes);
     const crew = activeTrip.crewConfirmed || activeTrip.crew || null;
-    const crewRows = buildProjectCloseoutCrewHours(crew, suggestedHours).map((member) => {
+    const crewRows = buildProjectCloseoutCrewHours(crew, suggestedHours, activeTrip.workerTimers).map((member) => {
       const memberMinutes = getWorkerTimerMinutesAt(activeTrip, member.uid, timerStoppedMs);
       const memberHours = memberMinutes == null
-        ? suggestedHours
+        ? null
         : projectWorkedHours(memberMinutes);
       return {
         ...member,
-        hours: memberHours.toFixed(2),
+        hours: memberHours == null ? "" : memberHours.toFixed(2),
       };
     });
     const savedMaterialNote = safeTrim(
@@ -2102,11 +2124,12 @@ const showWorkload = false;
     );
     const savedWorkNote = getTripWorkNotesSummary(activeTrip);
 
+    projectCloseoutTripRef.current = activeTrip;
     setProjectHoursWorked(suggestedHours.toFixed(2));
     setProjectTimerMinutes(elapsedMinutes);
     setProjectTimerStoppedAt(timerStoppedAt);
     setProjectTimerNeedsReview(timerNeedsReview);
-    setProjectCorrectHoursOpen(false);
+    setProjectCorrectHoursOpen(crewRows.some((member) => !member.hours));
     setProjectCrewHours(crewRows);
     setProjectMaterialsOpen(Boolean(savedMaterialNote));
     setProjectCloseoutNotes(savedWorkNote);
@@ -2118,7 +2141,12 @@ const showWorkload = false;
   }
 
   async function handleSubmitProjectCloseoutFromDock() {
-    if (!activeTrip || !isProjectActiveTrip || !canProjectCloseout) return;
+    if (!activeTrip || !isProjectActiveTrip || !canProjectCloseout || projectCloseoutSaving) return;
+    const openedTrip = projectCloseoutTripRef.current;
+    if (!openedTrip || openedTrip.id !== activeTrip.id) {
+      setProjectCloseoutError("The active trip changed. Close this dialog and open Finish Day again.");
+      return;
+    }
 
     const projectId = safeTrim(activeTrip.link?.projectId);
     if (!projectId) {
@@ -2127,9 +2155,9 @@ const showWorkload = false;
     }
 
     const hoursNumber = Number(projectHoursWorked);
-    if (!isValidProjectSavedHours(hoursNumber)) {
+    if (!isValidProjectSavedHours(projectHoursWorked)) {
       setProjectCloseoutError(
-        "Enter actual project hours in 0.01-hour increments (zero is allowed if no work was done).",
+        "Enter project payroll hours in half-hour increments (0, 1.0, 1.5, 2.0, etc.).",
       );
       return;
     }
@@ -2137,9 +2165,9 @@ const showWorkload = false;
     const crewHoursByUid: Record<string, number> = {};
     for (const member of projectCrewHours) {
       const memberHours = Number(member.hours);
-      if (!isValidProjectSavedHours(memberHours)) {
+      if (!isValidProjectSavedHours(member.hours)) {
         setProjectCloseoutError(
-          `${member.name}'s hours must be actual worked time in 0.01-hour increments.`,
+          `${member.name}'s hours must be 0 or at least 1.0, in half-hour increments.`,
         );
         return;
       }
@@ -2175,9 +2203,11 @@ const showWorkload = false;
         throw new Error("This trip is no longer in progress. Refresh before closing it.");
       }
       if (
-        JSON.stringify(liveTripData.workerTimers || {}) !== JSON.stringify(activeTrip.workerTimers || {}) ||
-        JSON.stringify(liveTripData.pauseBlocks || []) !== JSON.stringify(activeTrip.pauseBlocks || []) ||
-        safeTrim(liveTripData.actualStartAt) !== safeTrim(activeTrip.actualStartAt)
+        JSON.stringify(liveTripData.workerTimers || {}) !== JSON.stringify(openedTrip.workerTimers || {}) ||
+        JSON.stringify(liveTripData.pauseBlocks || []) !== JSON.stringify(openedTrip.pauseBlocks || []) ||
+        JSON.stringify(liveTripData.crewConfirmed || liveTripData.crew || {}) !== JSON.stringify(openedTrip.crewConfirmed || openedTrip.crew || {}) ||
+        JSON.stringify(liveTripData.crewChangeHistory || []) !== JSON.stringify(openedTrip.crewChangeHistory || []) ||
+        safeTrim(liveTripData.actualStartAt || liveTripData.startedAt) !== safeTrim(openedTrip.actualStartAt || openedTrip.startedAt)
       ) {
         throw new Error("Trip timer changed since closeout opened. Close this dialog and select Finish Day again so the worked hours are refreshed.");
       }
@@ -2188,7 +2218,7 @@ const showWorkload = false;
         projectTimerMinutes,
       );
       const submittedHoursAdjusted =
-        Math.abs(projectWorkedHours(projectTimerMinutes) - hoursNumber) >= 0.01;
+        rawRoundedTimerHours !== hoursNumber;
       const projectRef = doc(db, "projects", projectId);
 
       const pauseBlocks: PauseBlock[] = Array.isArray(activeTrip.pauseBlocks)
@@ -2289,6 +2319,11 @@ const showWorkload = false;
         actorName: myDisplayName || null,
         source: "project_trip_closeout",
       });
+
+      const expectedPaidMembers = Object.values(crewHoursByUid).filter((hours) => hours > 0).length;
+      if (synced.skippedReason || synced.memberCount !== expectedPaidMembers) {
+        throw new Error(synced.skippedReason || "Crew payroll entries could not be matched. Review the trip before finishing.");
+      }
 
       tripUpdates.closeout = {
         outcome: "done_today",
@@ -4094,7 +4129,7 @@ const showWorkload = false;
                         variant="h4"
                         sx={{ fontWeight: 800, lineHeight: 1 }}
                       >
-                        {Number(projectHoursWorked || 0).toFixed(2)}
+                        {isValidProjectSavedHours(projectHoursWorked) ? Number(projectHoursWorked).toFixed(2) : "—"}
                       </Typography>
                       <Typography variant="body2" color="text.secondary">
                         hours
@@ -4117,7 +4152,7 @@ const showWorkload = false;
                   From trip timer: {formatElapsedMinutes(projectTimerMinutes)}
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
-                  Actual active time, excluding pauses • displayed to 0.01 hr
+                  Saved payroll hours are rounded to the nearest half-hour (midpoints down). Actual timer minutes are retained separately.
                 </Typography>
               </Stack>
             </Paper>
@@ -4156,7 +4191,7 @@ const showWorkload = false;
                     label="Hours for the entire crew"
                     type="number"
                     size="small"
-                    inputProps={{ min: 0, step: 0.01 }}
+                    inputProps={{ min: 0, step: 0.5 }}
                     value={projectHoursWorked}
                     onChange={(e) => {
                       const nextHours = e.target.value;
@@ -4169,7 +4204,8 @@ const showWorkload = false;
                       );
                     }}
                     disabled={projectCloseoutSaving}
-                    helperText="Updates the trip duration and each crew member's worked hours; do not include pauses."
+                    error={!isValidProjectSavedHours(projectHoursWorked)}
+                    helperText="Sets all crew payroll hours. Use 0 or 1.0, 1.5, 2.0, etc.; exclude pauses."
                     fullWidth
                   />
 
@@ -4179,7 +4215,7 @@ const showWorkload = false;
                       label={`${member.name} • ${member.roleLabel}`}
                       type="number"
                       size="small"
-                      inputProps={{ min: 0, step: 0.01 }}
+                      inputProps={{ min: 0, step: 0.5 }}
                       value={member.hours}
                       onChange={(e) =>
                         setProjectCrewHours((current) =>
@@ -4191,7 +4227,8 @@ const showWorkload = false;
                         )
                       }
                       disabled={projectCloseoutSaving}
-                      helperText="Actual worked hours • 0.01 hr increments • excludes pauses"
+                      error={!isValidProjectSavedHours(member.hours)}
+                      helperText="Payroll hours: 0 or at least 1.0, in half-hour increments."
                       fullWidth
                     />
                   ))}
@@ -4238,8 +4275,8 @@ const showWorkload = false;
                 </Typography>
               ) : projectCrewHours.every(
                   (member) =>
-                    Number(member.hours || 0) ===
-                    Number(projectCrewHours[0]?.hours || 0),
+                    isValidProjectSavedHours(member.hours) &&
+                    Number(member.hours) === Number(projectCrewHours[0]?.hours),
                 ) ? (
                 <Typography variant="body2" color="text.secondary">
                   {projectCrewHours.map((member) => member.name).join(" + ")}{" "}
@@ -4265,7 +4302,7 @@ const showWorkload = false;
                         component="span"
                         sx={{ color: "text.primary", fontWeight: 700 }}
                       >
-                        {Number(member.hours || 0).toFixed(2)} hours
+                        {isValidProjectSavedHours(member.hours) ? `${Number(member.hours).toFixed(2)} hours` : "Needs correction"}
                       </Box>
                     </Typography>
                   ))}
@@ -4338,7 +4375,7 @@ const showWorkload = false;
             color="warning"
             startIcon={<StopRoundedIcon />}
             onClick={handleSubmitProjectCloseoutFromDock}
-            disabled={projectCloseoutSaving}
+            disabled={projectCloseoutSaving || !isValidProjectSavedHours(projectHoursWorked) || projectCrewHours.length === 0 || projectCrewHours.some((member) => !isValidProjectSavedHours(member.hours))}
             sx={{ borderRadius: 99, boxShadow: "none", px: 2.25 }}
           >
             {projectCloseoutSaving ? "Saving..." : "Save & Finish Today's Trip"}

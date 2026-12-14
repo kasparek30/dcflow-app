@@ -1,6 +1,9 @@
 // app/projects/[projectId]/page.tsx
 "use client";
 
+import { resolveDailyHelpers, sameHelperSlots } from "../../../src/lib/resolve-daily-crew";
+import { fetchDailyCrewOverrides, useDailyCrewOverrides } from "../../../src/lib/use-daily-crew-overrides";
+
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -140,6 +143,7 @@ import {
 } from "firebase/storage";
 
 type TechnicianOption = {
+  preferredTechnicianId?: string | null;
   uid: string;
   displayName: string;
   active: boolean;
@@ -1690,6 +1694,8 @@ export default function ProjectDetailPage() {
   const [attachmentsSuccess, setAttachmentsSuccess] = useState("");
 
   const [tripModal, setTripModal] = useState<TripModalState>(emptyTripModal());
+  const [tripAutoCrew, setTripAutoCrew] = useState(false);
+  const [tripCrewBaseline, setTripCrewBaseline] = useState<{ primary: string; secondary: string; ids: string[] } | null>(null);
   const [tripModalBusy, setTripModalBusy] = useState(false);
   const [tripModalErr, setTripModalErr] = useState("");
   const [tripModalOk, setTripModalOk] = useState("");
@@ -1870,32 +1876,25 @@ const canMarkTmReadyToBill =
     appUser?.role === "apprentice";
 
   const helperCandidates = useMemo(() => {
-    const candidates: {
-      uid: string;
-      name: string;
-      laborRole: string;
-      defaultPairedTechUid?: string | null;
-    }[] = [];
+    const profiles = new Map(employeeProfiles.map(p => [String(p.userUid || "").trim(), p]));
+    return technicians.filter(u => u.active && ["helper", "apprentice"].includes(normalizeRole(u.role)))
+      .map(u => ({ uid: u.uid, name: u.displayName, laborRole: normalizeRole(u.role),
+        defaultPairedTechUid: String(u.preferredTechnicianId || "").trim() || profiles.get(u.uid)?.defaultPairedTechUid || null }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [employeeProfiles, technicians]);
 
-    for (const p of employeeProfiles) {
-      if ((p.employmentStatus || "current").toLowerCase() !== "current") continue;
-      const labor = normalizeRole(p.laborRole);
-      if (labor !== "helper" && labor !== "apprentice") continue;
-
-      const uid = String(p.userUid || "").trim();
-      if (!uid) continue;
-
-      candidates.push({
-        uid,
-        name: p.displayName || "Unnamed",
-        laborRole: labor,
-        defaultPairedTechUid: p.defaultPairedTechUid ?? null,
-      });
-    }
-
-    candidates.sort((a, b) => a.name.localeCompare(b.name));
-    return candidates;
-  }, [employeeProfiles]);
+  const projectDailyCrew = useDailyCrewOverrides(tripModal.date, canEditProject && tripModal.open);
+  const modalBaseline = tripCrewBaseline && tripCrewBaseline.primary === tripModal.primaryTechUid && tripCrewBaseline.secondary === tripModal.secondaryTechUid
+    ? tripCrewBaseline.ids : undefined;
+  const modalAutoHelpers = useMemo(() => resolveDailyHelpers({ date: tripModal.date,
+    primaryUid: tripModal.primaryTechUid, secondaryUid: tripModal.secondaryTechUid,
+    helpers: helperCandidates, overrides: projectDailyCrew.rows, baselineIds: modalBaseline }),
+    [tripModal.date, tripModal.primaryTechUid, tripModal.secondaryTechUid, helperCandidates, projectDailyCrew.rows, modalBaseline]);
+  useEffect(() => {
+    if (!tripModal.open || !tripAutoCrew || !projectDailyCrew.ready) return;
+    setTripModal(m => m.helperUid === (modalAutoHelpers[0]?.uid || "") && m.secondaryHelperUid === (modalAutoHelpers[1]?.uid || "") ? m :
+      { ...m, helperUid: modalAutoHelpers[0]?.uid || "", secondaryHelperUid: modalAutoHelpers[1]?.uid || "" });
+  }, [tripModal.open, tripAutoCrew, projectDailyCrew.ready, modalAutoHelpers]);
 
   const selectedCustomerFromProject = useMemo(() => {
     return customers.find((customer) => customer.id === (project?.customerId || "")) ?? null;
@@ -2668,6 +2667,7 @@ const canMarkTmReadyToBill =
               displayName: data.displayName ?? "Unnamed Field Worker",
               active: data.active ?? false,
               role: data.role ?? "technician",
+              preferredTechnicianId: data.preferredTechnicianId ?? null,
             };
           })
           .filter(
@@ -3717,6 +3717,7 @@ const canMarkTmReadyToBill =
       return;
     }
 
+    if (techLoading || profilesLoading || techError || profilesError) { alert("Crew data is not ready. Reload the project and try again."); return; }
     const crew = getEffectiveCrewForStage(stageKey);
     const primaryUid = crew.primary.trim();
     if (!primaryUid) {
@@ -3731,11 +3732,20 @@ const canMarkTmReadyToBill =
     const secondaryHelperUid = safeTrim(crew.secondaryHelper || "");
 
     const primaryName = findTechName(primaryUid) || "Primary Tech";
-    const helperName = helperUid ? findHelperName(helperUid) || "Helper" : null;
     const secondaryName = secondaryUid ? findTechName(secondaryUid) || "Secondary Tech" : null;
-    const secondaryHelperName = secondaryHelperUid
-      ? findHelperName(secondaryHelperUid) || "Helper"
-      : null;
+
+    // Resolve every date before starting writes, so an unreadable override does not partially create a range.
+    const resolvedByDate = new Map<string, typeof helperCandidates>();
+    try {
+      for (const dateIso of dates) {
+        const existing = await getDoc(doc(db, "trips", `proj_${project.id}_${stageKey}_${dateIso}`));
+        if (existing.exists()) continue;
+        const resolved = resolveDailyHelpers({ date: dateIso, primaryUid, secondaryUid, helpers: helperCandidates,
+          overrides: await fetchDailyCrewOverrides(dateIso), baselineIds: [helperUid, secondaryHelperUid].filter(Boolean) });
+        if (resolved.length > 2) throw new Error(`${dateIso}: more than two helpers assigned. Schedule individually to choose crew.`);
+        resolvedByDate.set(dateIso, resolved);
+      }
+    } catch (err) { alert(err instanceof Error ? err.message : "Could not load daily crews."); return; }
 
     const batchMax = 450;
     let batch = writeBatch(db);
@@ -3756,6 +3766,8 @@ const canMarkTmReadyToBill =
         continue;
       }
 
+      const resolved = resolvedByDate.get(dateIso);
+      if (!resolved) { skipped += 1; continue; }
       const payload = {
         active: true,
         type: "project",
@@ -3771,12 +3783,12 @@ const canMarkTmReadyToBill =
         crew: {
           primaryTechUid: primaryUid,
           primaryTechName: primaryName,
-          helperUid: helperUid || null,
-          helperName: helperName,
+          helperUid: resolved[0]?.uid || null,
+          helperName: resolved[0]?.name || null,
           secondaryTechUid: secondaryUid || null,
           secondaryTechName: secondaryName,
-          secondaryHelperUid: secondaryHelperUid || null,
-          secondaryHelperName: secondaryHelperName,
+          secondaryHelperUid: resolved[1]?.uid || null,
+          secondaryHelperName: resolved[1]?.name || null,
         },
         link: {
           projectId: project.id,
@@ -3864,7 +3876,7 @@ const canMarkTmReadyToBill =
       details: [
         `Date range: ${start}${end && end !== start ? ` → ${end}` : ""}`,
         `Primary Tech: ${primaryName}`,
-        ...(helperName ? [`Helper: ${helperName}`] : []),
+        "Helper assignments resolved independently for each date.",
       ],
     });
   }
@@ -3890,6 +3902,7 @@ const canMarkTmReadyToBill =
       trimStart: trimFinishScheduledDate,
     });
 
+    if (techLoading || profilesLoading || techError || profilesError) { alert("Crew data is not ready. Reload the project and try again."); return; }
     const crew = getEffectiveCrewForStage(stageKey);
     const primaryUid = safeTrim(crew.primary);
     if (!primaryUid) {
@@ -3897,9 +3910,17 @@ const canMarkTmReadyToBill =
       return;
     }
 
-    const helperUid = safeTrim(crew.helper || "");
+    const baseHelperUid = safeTrim(crew.helper || "");
     const secondaryUid = safeTrim(crew.secondary || "");
-    const secondaryHelperUid = safeTrim(crew.secondaryHelper || "");
+    const baseSecondaryHelperUid = safeTrim(crew.secondaryHelper || "");
+    let resolved: typeof helperCandidates;
+    try {
+      resolved = resolveDailyHelpers({ date: dateIso, primaryUid, secondaryUid, helpers: helperCandidates,
+        overrides: await fetchDailyCrewOverrides(dateIso), baselineIds: [baseHelperUid, baseSecondaryHelperUid].filter(Boolean) });
+      if (resolved.length > 2) throw new Error("More than two helpers assigned. Schedule individually to choose crew.");
+    } catch (err) { alert(err instanceof Error ? err.message : "Could not load daily crew."); return; }
+    const helperUid = resolved[0]?.uid || "";
+    const secondaryHelperUid = resolved[1]?.uid || "";
 
     const primaryName = findTechName(primaryUid) || "Primary Tech";
     const helperName = helperUid ? findHelperName(helperUid) || "Helper" : null;
@@ -4252,6 +4273,8 @@ const canMarkTmReadyToBill =
           })
         : toIsoDate(new Date());
 
+    setTripAutoCrew(true);
+    setTripCrewBaseline({ primary: safeTrim(defaults.primary), secondary: safeTrim(defaults.secondary), ids: [safeTrim(defaults.helper), safeTrim(defaults.secondaryHelper)].filter(Boolean) });
     setTripModalErr("");
     setTripModalOk("");
     setTripModal({
@@ -4285,6 +4308,8 @@ const canMarkTmReadyToBill =
 
     const tw = String(t.timeWindow || "all_day") as "am" | "pm" | "all_day" | "custom";
 
+    setTripAutoCrew(false);
+    setTripCrewBaseline(null);
     setTripModal({
       open: true,
       mode: "edit",
@@ -4355,6 +4380,13 @@ const canMarkTmReadyToBill =
       const primaryUid = safeTrim(tripModal.primaryTechUid);
       if (!primaryUid) throw new Error("Lead field worker is required.");
 
+      if (tripAutoCrew) {
+        if (!projectDailyCrew.ready || techLoading || profilesLoading || techError || profilesError) throw new Error("Daily crew or employee data is not ready.");
+        const latest = resolveDailyHelpers({ date, primaryUid, secondaryUid: tripModal.secondaryTechUid,
+          helpers: helperCandidates, overrides: await fetchDailyCrewOverrides(date), baselineIds: modalBaseline });
+        if (latest.length > 2 || !sameHelperSlots(latest, tripModal.helperUid, tripModal.secondaryHelperUid))
+          throw new Error("Daily crew changed or exceeds two helper slots. Review crew before saving.");
+      }
       const helperUid = safeTrim(tripModal.helperUid);
       const secondaryUid = safeTrim(tripModal.secondaryTechUid);
       const secondaryHelperUid = safeTrim(tripModal.secondaryHelperUid);
@@ -7112,6 +7144,10 @@ if (nextStatus === "active_work") {
                   <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
                     Crew
                   </Typography>
+                  {canEditProject ? <FormControlLabel control={<Switch checked={tripAutoCrew} disabled={tripModalBusy} onChange={e => setTripAutoCrew(e.target.checked)} />} label="Auto-fill crew for selected date" /> : null}
+                  {tripAutoCrew && !projectDailyCrew.ready ? <Alert severity={projectDailyCrew.error ? "error" : "info"}>{projectDailyCrew.error || "Loading daily crew…"}</Alert> : null}
+                  {tripAutoCrew && modalAutoHelpers.length > 2 ? <Alert severity="warning">More than two helpers assigned. Turn off auto-fill and choose two.</Alert> : null}
+                  {tripAutoCrew && projectDailyCrew.ready && projectDailyCrew.rows.some(r => r.active && [tripModal.primaryTechUid, tripModal.secondaryTechUid].includes(r.assignedTechUid)) ? <Alert severity="info">Daily crew reassignment applied for {tripModal.date}.</Alert> : null}
 
                   <Box
                     sx={{
@@ -7151,7 +7187,7 @@ if (nextStatus === "active_work") {
                       <Select
                         label="Helper"
                         value={tripModal.helperUid}
-                        onChange={(e) => setTripModal((m) => ({ ...m, helperUid: e.target.value }))}
+                        onChange={(e) => { setTripAutoCrew(false); setTripModal((m) => ({ ...m, helperUid: e.target.value })); }}
                         disabled={tripModalBusy}
                         {...selectMenuProps()}
                       >
@@ -7194,12 +7230,7 @@ if (nextStatus === "active_work") {
                       <Select
                         label="Secondary Helper"
                         value={tripModal.secondaryHelperUid}
-                        onChange={(e) =>
-                          setTripModal((m) => ({
-                            ...m,
-                            secondaryHelperUid: e.target.value,
-                          }))
-                        }
+                        onChange={(e) => { setTripAutoCrew(false); setTripModal(m => ({ ...m, secondaryHelperUid: e.target.value })); }}
                         disabled={tripModalBusy}
                         {...selectMenuProps()}
                       >
@@ -7253,7 +7284,7 @@ if (nextStatus === "active_work") {
             <Button
               variant="contained"
               onClick={saveTripModal}
-              disabled={tripModalBusy}
+              disabled={tripModalBusy || (tripAutoCrew && (!projectDailyCrew.ready || techLoading || profilesLoading || Boolean(techError || profilesError) || modalAutoHelpers.length > 2 || !sameHelperSlots(modalAutoHelpers, tripModal.helperUid, tripModal.secondaryHelperUid)))}
               sx={{ borderRadius: 99, boxShadow: "none" }}
             >
               {tripModalBusy ? "Saving..." : "Save Changes"}

@@ -1,6 +1,9 @@
 // app/service-tickets/[ticketId]/page.tsx
 "use client";
 
+import { resolveDailyHelpers, sameHelperSlots } from "../../../src/lib/resolve-daily-crew";
+import { fetchDailyCrewOverrides, useDailyCrewOverrides } from "../../../src/lib/use-daily-crew-overrides";
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -383,6 +386,7 @@ type PurchaseOrderLite = {
 };
 
 type TechnicianOption = {
+  preferredTechnicianId?: string | null;
   uid: string;
   displayName: string;
   active: boolean;
@@ -2969,46 +2973,21 @@ export default function ServiceTicketDetailPage({ params }: Props) {
   const [closeFollowUpErr, setCloseFollowUpErr] = useState("");
 
   const helperCandidates = useMemo(() => {
-    const items = employeeProfiles
-      .filter(
-        (p) =>
-          String(p.employmentStatus || "current").toLowerCase() === "current",
-      )
-      .filter((p) => {
-        const labor = normalizeRole(p.laborRole);
-        return labor === "helper" || labor === "apprentice";
-      })
-      .map((p) => ({
-        uid: String(p.userUid || "").trim(),
-        name: p.displayName || "Unnamed",
-        laborRole: normalizeRole(p.laborRole),
-        defaultPairedTechUid: p.defaultPairedTechUid ?? null,
-      }))
-      .filter((p) => p.uid);
+    const profiles = new Map(employeeProfiles.map(p => [String(p.userUid || "").trim(), p]));
+    return technicians.filter(u => u.active && ["helper", "apprentice"].includes(normalizeRole(u.role)))
+      .map(u => ({ uid: u.uid, name: u.displayName, laborRole: normalizeRole(u.role),
+        defaultPairedTechUid: String(u.preferredTechnicianId || "").trim() || profiles.get(u.uid)?.defaultPairedTechUid || null }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [employeeProfiles, technicians]);
 
-    items.sort((a, b) => a.name.localeCompare(b.name));
-    return items;
-  }, [employeeProfiles]);
-
-  const defaultHelperForPrimary = useMemo(() => {
-    const techUid = tripPrimaryTechUid.trim();
-    if (!techUid) return "";
-    return (
-      helperCandidates.find(
-        (h) => String(h.defaultPairedTechUid || "").trim() === techUid,
-      )?.uid || ""
-    );
-  }, [tripPrimaryTechUid, helperCandidates]);
-
-  const defaultHelperForEditPrimary = useMemo(() => {
-    const techUid = editTripPrimaryTechUid.trim();
-    if (!techUid) return "";
-    return (
-      helperCandidates.find(
-        (h) => String(h.defaultPairedTechUid || "").trim() === techUid,
-      )?.uid || ""
-    );
-  }, [editTripPrimaryTechUid, helperCandidates]);
+  const createDailyCrew = useDailyCrewOverrides(tripDate, canDispatch);
+  const editDailyCrew = useDailyCrewOverrides(editTripDate, canDispatch && Boolean(editTripId));
+  const defaultHelpersForPrimary = useMemo(() => resolveDailyHelpers({ date: tripDate,
+    primaryUid: tripPrimaryTechUid, secondaryUid: tripSecondaryTechUid, helpers: helperCandidates,
+    overrides: createDailyCrew.rows }), [tripDate, tripPrimaryTechUid, tripSecondaryTechUid, helperCandidates, createDailyCrew.rows]);
+  const defaultHelpersForEditPrimary = useMemo(() => resolveDailyHelpers({ date: editTripDate,
+    primaryUid: editTripPrimaryTechUid, secondaryUid: editTripSecondaryTechUid, helpers: helperCandidates,
+    overrides: editDailyCrew.rows }), [editTripDate, editTripPrimaryTechUid, editTripSecondaryTechUid, helperCandidates, editDailyCrew.rows]);
 
   const scheduleHolidayNames = useMemo(
     () => getHolidayNamesForDate(companyHolidays, tripDate),
@@ -3021,17 +3000,10 @@ export default function ServiceTicketDetailPage({ params }: Props) {
   );
 
   useEffect(() => {
-    if (!editTripUseDefaultHelper) return;
-    if (!editTripPrimaryTechUid.trim()) {
-      setEditTripHelperUid("");
-      return;
-    }
-    setEditTripHelperUid(defaultHelperForEditPrimary);
-  }, [
-    editTripUseDefaultHelper,
-    editTripPrimaryTechUid,
-    defaultHelperForEditPrimary,
-  ]);
+    if (!editTripUseDefaultHelper || !editDailyCrew.ready || !editTripId) return;
+    setEditTripHelperUid(defaultHelpersForEditPrimary[0]?.uid || "");
+    setEditTripSecondaryHelperUid(defaultHelpersForEditPrimary[1]?.uid || "");
+  }, [editTripUseDefaultHelper, editDailyCrew.ready, editTripId, defaultHelpersForEditPrimary]);
 
   useEffect(() => {
     if (!ticket?.billing) {
@@ -3234,6 +3206,7 @@ export default function ServiceTicketDetailPage({ params }: Props) {
                 displayName: user.displayName ?? "Unnamed Technician",
                 active: user.active ?? false,
                 role: user.role ?? "technician",
+                preferredTechnicianId: user.preferredTechnicianId ?? null,
               };
             })
             .filter(
@@ -3738,13 +3711,10 @@ export default function ServiceTicketDetailPage({ params }: Props) {
   }, [editTripTimeWindow]);
 
   useEffect(() => {
-    if (!tripUseDefaultHelper) return;
-    if (!tripPrimaryTechUid.trim()) {
-      setTripHelperUid("");
-      return;
-    }
-    setTripHelperUid(defaultHelperForPrimary);
-  }, [tripUseDefaultHelper, tripPrimaryTechUid, defaultHelperForPrimary]);
+    if (!tripUseDefaultHelper || !createDailyCrew.ready) return;
+    setTripHelperUid(defaultHelpersForPrimary[0]?.uid || "");
+    setTripSecondaryHelperUid(defaultHelpersForPrimary[1]?.uid || "");
+  }, [tripUseDefaultHelper, createDailyCrew.ready, defaultHelpersForPrimary]);
 
   useEffect(() => {
     let cancelled = false;
@@ -6366,6 +6336,15 @@ export default function ServiceTicketDetailPage({ params }: Props) {
       return;
     }
 
+    if (tripUseDefaultHelper) {
+      try {
+        if (!createDailyCrew.ready) throw new Error("Daily crew is still loading.");
+        const latest = resolveDailyHelpers({ date: tripDate, primaryUid: tripPrimaryTechUid,
+          secondaryUid: tripSecondaryTechUid, helpers: helperCandidates, overrides: await fetchDailyCrewOverrides(tripDate) });
+        if (latest.length > 2 || !sameHelperSlots(latest, tripHelperUid, tripSecondaryHelperUid))
+          throw new Error("Daily crew changed or exceeds two helper slots. Review crew before saving.");
+      } catch (e) { setTripSaveError(e instanceof Error ? e.message : "Could not verify daily crew."); return; }
+    }
     const freshDayTrips = await loadAvailabilityTripsForDate(tripDate);
 
     const latestDispatchConflicts = collectDispatchOverrideConflicts({
@@ -7647,18 +7626,8 @@ async function handleStartTrip(trip: TripDoc) {
       String(trip.dispatchOverride?.reason || ""),
     );
 
-    const tripPrimaryUid = String(trip.crew?.primaryTechUid || "").trim();
-    const tripHelperUid = String(trip.crew?.helperUid || "").trim();
-    const defaultHelperUid =
-      helperCandidates.find(
-        (h) => String(h.defaultPairedTechUid || "").trim() === tripPrimaryUid,
-      )?.uid || "";
-
-    setEditTripUseDefaultHelper(
-      Boolean(
-        tripPrimaryUid && tripHelperUid && defaultHelperUid === tripHelperUid,
-      ),
-    );
+    // Existing trips preserve their saved crew unless the dispatcher opts in.
+    setEditTripUseDefaultHelper(false);
 
     setEditTripId(trip.id);
     setEditTripDate(trip.date || isoTodayLocal());
@@ -7705,6 +7674,13 @@ async function handleStartTrip(trip: TripDoc) {
         throw new Error("Enter a valid start and end time.");
       }
 
+      if (editTripUseDefaultHelper) {
+        if (!editDailyCrew.ready) throw new Error("Daily crew is still loading.");
+        const latest = resolveDailyHelpers({ date: editTripDate, primaryUid: editTripPrimaryTechUid,
+          secondaryUid: editTripSecondaryTechUid, helpers: helperCandidates, overrides: await fetchDailyCrewOverrides(editTripDate) });
+        if (latest.length > 2 || !sameHelperSlots(latest, editTripHelperUid, editTripSecondaryHelperUid))
+          throw new Error("Daily crew changed or exceeds two helper slots. Review crew before saving.");
+      }
       const freshDayTrips = await loadAvailabilityTripsForDate(editTripDate);
 
       const latestDispatchConflicts = collectDispatchOverrideConflicts({
@@ -13320,9 +13296,12 @@ async function handleStartTrip(trip: TripDoc) {
                         }
                       />
                     }
-                    label="Use default helper pairing"
+                    label="Auto-fill crew for selected date"
                   />
 
+                  {editTripUseDefaultHelper && !editDailyCrew.ready ? <Alert severity={editDailyCrew.error ? "error" : "info"}>{editDailyCrew.error || "Loading daily crew…"}</Alert> : null}
+                  {editTripUseDefaultHelper && defaultHelpersForEditPrimary.length > 2 ? <Alert severity="warning">More than two helpers assigned. Turn off auto-fill and choose two.</Alert> : null}
+                  {editTripUseDefaultHelper && editDailyCrew.ready && editDailyCrew.rows.some(r => r.active && [editTripPrimaryTechUid, editTripSecondaryTechUid].includes(r.assignedTechUid)) ? <Alert severity="info">Daily crew reassignment applied for {editTripDate}.</Alert> : null}
                   <TextField
                     select
                     label="Helper / Apprentice (optional)"
@@ -13363,9 +13342,7 @@ async function handleStartTrip(trip: TripDoc) {
                     select
                     label="Secondary Helper (optional)"
                     value={editTripSecondaryHelperUid}
-                    onChange={(e) =>
-                      setEditTripSecondaryHelperUid(e.target.value)
-                    }
+                    onChange={(e) => { setEditTripUseDefaultHelper(false); setEditTripSecondaryHelperUid(e.target.value); }}
                   >
                     <MenuItem value="">— None —</MenuItem>
                     {helperCandidates.map((helper) => {
@@ -13488,7 +13465,7 @@ async function handleStartTrip(trip: TripDoc) {
                   variant="contained"
                   onClick={handleSaveTripEdit}
                   disabled={
-                    editTripSaving || isInvoicedTicket || !editCanSubmit
+                    editTripSaving || isInvoicedTicket || !editCanSubmit || (editTripUseDefaultHelper && (!editDailyCrew.ready || defaultHelpersForEditPrimary.length > 2 || !sameHelperSlots(defaultHelpersForEditPrimary, editTripHelperUid, editTripSecondaryHelperUid)))
                   }
                 >
                   {editTripSaving ? "Saving..." : "Save Changes"}

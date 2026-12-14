@@ -1,6 +1,9 @@
 // app/service-tickets/[ticketId]/schedule/page.tsx
 "use client";
 
+import { resolveDailyHelpers, sameHelperSlots } from "../../../../src/lib/resolve-daily-crew";
+import { fetchDailyCrewOverrides, useDailyCrewOverrides } from "../../../../src/lib/use-daily-crew-overrides";
+
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -1303,16 +1306,12 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
     selectedEndTime,
   ]);
 
-  const regularHelpersForPrimary = useMemo(() => {
-    if (!selectedPrimaryUid) return [] as HelperOption[];
+  const dailyCrew = useDailyCrewOverrides(selectedDate, canDispatch);
 
-    return helpers
-      .filter(
-        (helper) =>
-          String(helper.defaultPairedTechUid || "").trim() === selectedPrimaryUid
-      )
-      .slice(0, 2);
-  }, [helpers, selectedPrimaryUid]);
+  const regularHelpersForPrimary = useMemo(() => {
+    return resolveDailyHelpers({ date: selectedDate, primaryUid: selectedPrimaryUid,
+      secondaryUid: selectedSecondaryUid, helpers, overrides: dailyCrew.rows });
+  }, [helpers, selectedDate, selectedPrimaryUid, selectedSecondaryUid, dailyCrew.rows]);
 
   const defaultHelpersForPrimary = useMemo(() => {
     return regularHelpersForPrimary.filter(
@@ -1327,7 +1326,7 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
   }, [regularHelpersForPrimary, selectedUnavailabilityByUid]);
 
   useEffect(() => {
-    if (!useDefaultHelper) return;
+    if (!useDefaultHelper || !dailyCrew.ready) return;
     if (!selectedPrimaryUid) {
       setSelectedHelperUid("");
       setSelectedSecondaryHelperUid("");
@@ -1338,7 +1337,7 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
 
     setSelectedHelperUid(defaultHelpersForPrimary[0]?.uid || "");
     setSelectedSecondaryHelperUid(defaultHelpersForPrimary[1]?.uid || "");
-  }, [useDefaultHelper, selectedPrimaryUid, defaultHelpersForPrimary]);
+  }, [useDefaultHelper, selectedPrimaryUid, defaultHelpersForPrimary, dailyCrew.ready]);
 
   const selectedMembers = useMemo(() => {
     const techMap = new Map(technicians.map((tech) => [tech.uid, tech.displayName]));
@@ -1689,6 +1688,9 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
 
     setSaveError("");
     setSaveSuccess("");
+    if (useDefaultHelper && (!dailyCrew.ready || !sameHelperSlots(defaultHelpersForPrimary, selectedHelperUid, selectedSecondaryHelperUid))) {
+      setSaveError("Daily crew is still updating. Review the crew and try again."); return;
+    }
 
     if (ticket.status === "invoiced") {
       setSaveError("Invoiced tickets are locked and cannot receive new trips.");
@@ -1785,6 +1787,14 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
     setSaving(true);
 
     try {
+      if (useDefaultHelper) {
+        const rows = await fetchDailyCrewOverrides(selectedDate);
+        const latest = resolveDailyHelpers({ date: selectedDate, primaryUid: selectedPrimaryUid,
+          secondaryUid: selectedSecondaryUid, helpers, overrides: rows })
+          .filter(h => !selectedUnavailabilityByUid.has(h.uid));
+        if (!sameHelperSlots(latest, selectedHelperUid, selectedSecondaryHelperUid) || latest.length > 2)
+          throw new Error("Daily crew changed or exceeds two helper slots. Review the crew before saving.");
+      }
       const now = nowIso();
 
       const helperUid = selectedHelperUid.trim() || "";
@@ -2316,10 +2326,10 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
                             >
                               <Box>
                                 <Typography variant="subtitle2" fontWeight={800}>
-                                  Regular Support Crew
+                                  Support Crew
                                 </Typography>
                                 <Typography variant="body2" color="text.secondary">
-                                  Load the usual helper / apprentice pairing for {primaryTechnicianName}.
+                                  Use the regular crew and active daily reassignments for the selected date.
                                 </Typography>
                               </Box>
 
@@ -2330,16 +2340,19 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
                                     onChange={(e) => setUseDefaultHelper(e.target.checked)}
                                   />
                                 }
-                                label="Use regular crew"
+                                label="Auto-fill crew"
                                 sx={{ mr: 0 }}
                               />
                             </Stack>
 
-                            {useDefaultHelper ? (
+                            {useDefaultHelper && !dailyCrew.ready ? <Alert severity={dailyCrew.error ? "error" : "info"}>{dailyCrew.error ? `Unable to load daily crew: ${dailyCrew.error}` : "Loading daily crew…"}</Alert> : null}
+                            {useDefaultHelper && defaultHelpersForPrimary.length > 2 ? <Alert severity="warning">More than two helpers are assigned. Turn off Auto-fill crew and choose two for this trip.</Alert> : null}
+                            {useDefaultHelper && dailyCrew.ready && dailyCrew.rows.some(r => r.active && [selectedPrimaryUid, selectedSecondaryUid].includes(r.assignedTechUid)) ? <Alert severity="info">Daily crew reassignment applied for {selectedDate}.</Alert> : null}
+                            {useDefaultHelper && dailyCrew.ready ? (
                               regularHelpersForPrimary.length > 0 ? (
                                 excludedDefaultHelpersForPrimary.length > 0 ? (
                                   <Alert severity="warning" variant="outlined" sx={{ borderRadius: 2 }}>
-                                    Regular crew adjusted: {defaultHelpersForPrimary.length > 0
+                                    Auto-filled crew adjusted: {defaultHelpersForPrimary.length > 0
                                       ? `${defaultHelpersForPrimary
                                           .map((helper) => helper.name)
                                           .join(" and ")} loaded. `
@@ -2352,14 +2365,14 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
                                   </Alert>
                                 ) : (
                                   <Alert severity="info" variant="outlined" sx={{ borderRadius: 2 }}>
-                                    Regular crew loaded: {defaultHelpersForPrimary
+                                    Crew loaded: {defaultHelpersForPrimary
                                       .map((helper) => helper.name)
                                       .join(" and ")}. Adjust below only if this trip uses a different crew.
                                   </Alert>
                                 )
                               ) : (
                                 <Alert severity="info" variant="outlined" sx={{ borderRadius: 2 }}>
-                                  No regular helper / apprentice pairing is saved for {primaryTechnicianName}.
+                                  No effective helper / apprentice pairing for {primaryTechnicianName}.
                                 </Alert>
                               )
                             ) : null}
@@ -2481,7 +2494,7 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
                       </Stack>
                     ) : (
                       <Alert severity="info" variant="outlined" sx={{ borderRadius: 3 }}>
-                        Select the primary technician to load regular crew and additional assignment options.
+                        Select the primary technician to load the effective crew and additional assignment options.
                       </Alert>
                     )}
 
@@ -2700,6 +2713,7 @@ export default function ServiceTicketSchedulePage({ params }: Props) {
                           saving ||
                           loading ||
                           availabilityLoading ||
+                          (useDefaultHelper && (!dailyCrew.ready || defaultHelpersForPrimary.length > 2 || !sameHelperSlots(defaultHelpersForPrimary, selectedHelperUid, selectedSecondaryHelperUid))) ||
                           !ticket ||
                           existingInProgressTicketTrips.length > 0 ||
                           isTicketTerminal(ticket.status)
